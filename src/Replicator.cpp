@@ -162,7 +162,7 @@ namespace Zest {
 
     bool Replicator::received() {
         std::error_code ec;
-        return !this->pending.empty() || std::visit([&ec](auto& s) { return s.lowest_layer().available(ec) > 0; }, *this->stream);
+        return !this->pending.empty() || (this->stream && std::visit([&ec](auto& s) { return s.lowest_layer().available(ec) > 0; }, *this->stream));
     }
 
     void Replicator::connect() {
