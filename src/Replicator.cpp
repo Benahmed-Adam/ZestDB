@@ -147,11 +147,22 @@ namespace Zest {
                 ZestLog(LogLevel::Error, std::format("Replication: write {} failed with code {}: {}", seq, static_cast<int>(result.code), command));
             }
         }
+        this->unsynced += items.size();
+        // More frames already received: apply them first, one sync then covers them all
+        if (this->unsynced < MAX_UNSYNCED && this->received()) {
+            return;
+        }
         if (!this->db.syncWAL()) {
             throw std::runtime_error("the WAL could not be synced");
         }
+        this->unsynced = 0;
         this->position = items.back().first + 1;
         this->savePosition();
+    }
+
+    bool Replicator::received() {
+        std::error_code ec;
+        return !this->pending.empty() || std::visit([&ec](auto& s) { return s.lowest_layer().available(ec) > 0; }, *this->stream);
     }
 
     void Replicator::connect() {

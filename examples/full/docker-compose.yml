@@ -1,0 +1,74 @@
+# Everything together: a primary, two replicas, the ZestShop web app with its admin panel, Prometheus and Grafana.
+# From this folder: docker compose up --build, then open http://localhost:8000 (admin account: admin/admin)
+x-zestdb: &zestdb
+  build: ../..
+  image: zestdb:local
+  stdin_open: true # docker compose attach <node> opens the REPL
+  tty: true
+
+services:
+  primary:
+    <<: *zestdb
+    # `user add` and the other user commands rewrite config.yaml: it is copied into the container once, so the admin
+    # panel can change it (until docker compose down)
+    entrypoint: ["sh", "-c", "[ -f .seeded ] || { cp /seed/config.yaml config.yaml && touch .seeded; }; exec zestdb"]
+    ports: ["7321:7321", "1237:1237"]
+    volumes:
+      - ./config/primary.yaml:/seed/config.yaml:ro
+      - primary-db:/data/db
+      - primary-archive:/data/archive
+
+  replica1:
+    <<: *zestdb
+    depends_on: [primary]
+    ports: ["7322:7321", "1238:1237"]
+    volumes:
+      - ./config/replica.yaml:/data/config.yaml:ro
+      - replica1-db:/data/db
+      - replica1-archive:/data/archive
+
+  replica2:
+    <<: *zestdb
+    depends_on: [primary]
+    ports: ["7323:7321", "1239:1237"]
+    volumes:
+      - ./config/replica.yaml:/data/config.yaml:ro
+      - replica2-db:/data/db
+      - replica2-archive:/data/archive
+
+  shop:
+    build: ./app
+    depends_on: [primary, replica1, replica2]
+    ports: ["8000:8000"]
+    environment:
+      ZEST_PRIMARY: primary:7321
+      ZEST_REPLICAS: replica1:7321,replica2:7321
+      GRAFANA_URL: http://localhost:3000
+      PROMETHEUS_URL: http://localhost:9090
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    depends_on: [primary, replica1, replica2]
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    depends_on: [prometheus]
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/zestdb-cluster.json
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana:/var/lib/grafana/dashboards:ro
+
+volumes:
+  primary-db:
+  primary-archive:
+  replica1-db:
+  replica1-archive:
+  replica2-db:
+  replica2-archive:

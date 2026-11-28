@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: zestdb
+    static_configs:
+      - targets: ["primary:1237"]
+        labels: { node: primary }
+      - targets: ["replica1:1237"]
+        labels: { node: replica1 }
+      - targets: ["replica2:1237"]
+        labels: { node: replica2 }

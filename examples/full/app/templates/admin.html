@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% block title %} · Admin{% endblock %}
+{% block head %}
+<style>
+  .tabs { display: flex; gap: .25rem; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin-bottom: 1rem; }
+  .tabs a { padding: .45rem .8rem; text-decoration: none; border-radius: 6px 6px 0 0; }
+  .tabs a.on { background: var(--card); border: 1px solid var(--line); border-bottom-color: var(--card); margin-bottom: -1px; }
+  section { display: none; } section.on { display: block; }
+  .row { display: flex; gap: 1rem; flex-wrap: wrap; } .row > * { flex: 1 1 20rem; }
+  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; background: var(--bad); }
+  .dot.up { background: var(--ok); }
+  .bars div { display: flex; align-items: center; gap: .5rem; margin: .2rem 0; }
+  .bars span.b { height: .8rem; background: var(--accent); border-radius: 3px; min-width: 2px; }
+</style>
+{% endblock %}
+{% block content %}
+<h1>Admin</h1>
+<div class="tabs">
+  {% for id, label in [('replication', 'Replication'), ('console', 'Console'), ('keys', 'Keys'), ('products', 'Products'), ('orders', 'Orders'), ('database', 'Database'), ('users', 'Users'), ('scripts', 'Scripts')] %}
+  <a href="#{{ id }}" data-tab="{{ id }}">{{ label }}</a>{% endfor %}
+</div>
+
+<section id="replication">
+  <div class="card">
+    <table id="nodes"><tr><th>Node</th><th>Role</th><th>Link</th><th>nextSeq</th><th>Lag (writes)</th><th>Keys</th><th>Disk</th><th>Cache hits</th><th>info round trip</th></tr></table>
+    <p class="muted">Refreshed every second from <code>info</code> on each node. A replica's lag is the primary's <code>nextSeq</code> minus its own.
+      Graphs: <a href="{{ grafana }}" target="_blank">Grafana</a> · <a href="{{ prometheus }}" target="_blank">Prometheus</a></p>
+  </div>
+  <h2>How fast does a write reach the replicas?</h2>
+  <div class="card">
+    <p style="display:flex;gap:.5rem;flex-wrap:wrap">
+      <button onclick="replTest(1)">1 write</button>
+      <button onclick="replTest(1000)">1,000 writes</button>
+      <button onclick="replTest(10000)">10,000 writes</button>
+      <button class="secondary" onclick="replTest(1, 20)">20 × 1 write</button>
+    </p>
+    <p class="muted">One write: <code>set repltest:last</code> on the primary, then each replica is asked <code>get repltest:last</code> in a loop until it holds the new value.
+      Several writes: they are sent in batches of 1,000, then each replica's <code>nextSeq</code> (from <code>info</code>) is polled until it reaches the primary's.</p>
+    <div id="replResults"></div>
+  </div>
+</section>
+
+<section id="console">
+  <div class="card">
+    <form id="consoleForm" class="inline" style="width:100%">
+      <select id="consoleNode">{% for n in nodes %}<option>{{ n }}</option>{% endfor %}</select>
+      <input id="consoleCmd" placeholder='g product:mug   ·   keys sw stock:   ·   info   ·   s x "1" on a replica: 312' style="flex:1;min-width:16rem" autocomplete="off">
+      <button>Run</button>
+    </form>
+    <p class="muted">Runs as the <code>admin</code> user of the chosen node. Try a write on a replica, then the same on the primary.
+      Shortcuts: {% for c in ['info', 'gcfg', 'keys lim 20', 'count', 'script ls', 'user ls', 'lsaves', 'h'] %}<a href="#" onclick="return runConsole('{{ c }}')"><code>{{ c }}</code></a> {% endfor %}</p>
+    <div id="consoleOut"></div>
+  </div>
+</section>
+
+<section id="keys">
+  <div class="card">
+    <form id="keysForm" class="inline">
+      <select id="keysNode">{% for n in nodes %}<option>{{ n }}</option>{% endfor %}</select>
+      <input id="keysPrefix" placeholder="prefix, e.g. cart: or stock:">
+      <button>List</button>
+    </form>
+    <p class="muted"><code>keys sw &lt;prefix&gt; lim 200</code> and <code>count sw &lt;prefix&gt;</code>, then <code>get</code> and <code>ttl</code> of each key, in one batch. Compare the same prefix on the primary and on a replica.</p>
+    <div id="keysOut"></div>
+  </div>
+</section>
+
+<section id="products">
+  <table>
+    <tr><th>Product</th><th>Price (cents) · <code>cas</code></th><th>Stock · <code>incr</code></th><th>Sale · <code>setexat</code> / <code>expireat</code> / <code>persist</code> / <code>del</code></th><th></th></tr>
+    {% for p in items %}
+    <tr>
+      <td><b>{{ p.id }}</b><br><span class="muted">{{ p.name }}</span></td>
+      <td><form class="inline" method="post" action="/admin/price"><input type="hidden" name="pid" value="{{ p.id }}"><input type="hidden" name="old" value="{{ p.price }}">
+        <input name="new" value="{{ p.price }}" size="7"><button class="secondary">Set</button></form></td>
+      <td><form class="inline" method="post" action="/admin/restock"><input type="hidden" name="pid" value="{{ p.id }}">{{ p.stock }}
+        <input name="n" value="10" size="4"><button class="secondary">Add</button></form></td>
+      <td><form class="inline" method="post" action="/admin/sale"><input type="hidden" name="pid" value="{{ p.id }}">
+        {% if p.sale %}<span class="tag">-{{ p.sale }} % · {{ (p.sale_ttl // 60 ~ ' min') if p.sale_ttl > 0 else 'no end' }}</span>{% endif %}
+        <input name="percent" value="{{ p.sale or 15 }}" size="3">% for <input name="minutes" value="30" size="3"> min
+        <button class="secondary" name="action" value="start">Start</button>
+        {% if p.sale %}<button class="secondary" name="action" value="extend">Extend</button><button class="secondary" name="action" value="permanent">No end</button><button class="secondary" name="action" value="end">End</button>{% endif %}
+      </form></td>
+      <td><form class="inline" method="post" action="/admin/product/delete" onsubmit="return confirm('Delete {{ p.id }}?')"><input type="hidden" name="pid" value="{{ p.id }}"><button class="danger">Delete</button></form></td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="muted">A price is changed with <code>cas</code>: if someone changed it since this page was loaded, the change is refused. The <code>price_is_cents</code> and <code>sale_in_range</code> triggers reject a negative price or a discount above 90 %, and deleting a product runs the <code>product_cascade</code> trigger, which deletes its price, stock and sale.</p>
+  <h2>New product · <code>setnx</code></h2>
+  <form class="card inline" method="post" action="/admin/product">
+    <input name="pid" placeholder="id" pattern="[a-z0-9-]{1,24}" required size="10"><input name="name" placeholder="name" required>
+    <input name="description" placeholder="description"><input name="price" placeholder="price (cents)" required size="10"><input name="stock" placeholder="stock" required size="6">
+    <button>Add</button>
+  </form>
+</section>
+
+<section id="orders">
+  <p class="inline" style="display:flex;gap:.5rem">
+    <form class="inline" method="post" action="/admin/orders"><button name="action" value="ship">Mark every order shipped (setby)</button></form>
+    <form class="inline" method="post" action="/admin/orders" onsubmit="return confirm('Delete every order?')"><button class="danger" name="action" value="purge">Delete every order (delby)</button></form>
+  </p>
+  <table>
+    <tr><th>Key</th><th>Total</th><th>Lines</th><th>Status</th><th>Placed by (<code>zest.caller</code>)</th></tr>
+    {% for o in orders %}<tr><td><code>{{ o.key }}</code></td><td>{{ '%.2f'|format(o.total / 100) }} €</td>
+      <td class="muted">{% for l in o.lines %}{{ l.qty }} × {{ l.product }}{{ ', ' if not loop.last }}{% endfor %}</td><td>{{ o.status }}</td><td>{{ o.by }}</td></tr>
+    {% else %}<tr><td colspan="5" class="muted">No order yet.</td></tr>{% endfor %}
+  </table>
+</section>
+
+<section id="database">
+  <div class="row">
+    <div class="card">
+      <h2 style="margin-top:0">Actions on the primary</h2>
+      <p style="display:flex;gap:.5rem;flex-wrap:wrap">
+        <form class="inline" method="post" action="/admin/db"><button name="action" value="save">save</button></form>
+        <form class="inline" method="post" action="/admin/db"><button class="secondary" name="action" value="flush">flush</button></form>
+        <form class="inline" method="post" action="/admin/db"><button class="secondary" name="action" value="reload">reload</button></form>
+        <form class="inline" method="post" action="/admin/db">
+          {% if config.readOnly %}<button class="danger" name="action" value="readonly-off">readOnly is on: turn it off</button>
+          {% else %}<button class="secondary" name="action" value="readonly-on">scfg readOnly true</button>{% endif %}</form>
+      </p>
+      <p class="muted">With <code>readOnly</code>, the shop still shows its catalog but every write fails with code 303.</p>
+      <h2>Archives · <code>lsaves</code> / <code>restore</code></h2>
+      <table>{% for s in saves %}<tr><td><code>{{ s }}</code></td><td>
+        <form class="inline" method="post" action="/admin/db" onsubmit="return confirm('Replace the database with {{ s }}? The replicas then get a full sync.')">
+          <input type="hidden" name="archive" value="{{ s }}"><button class="danger" name="action" value="restore">Restore</button></form></td></tr>
+        {% else %}<tr><td class="muted">No archive yet: click save.</td></tr>{% endfor %}</table>
+    </div>
+    <div class="card"><h2 style="margin-top:0"><code>info</code></h2><pre>{{ info|tojson(indent=2) }}</pre>
+      <h2><code>gcfg</code></h2><pre>{{ config|tojson(indent=2) }}</pre></div>
+  </div>
+</section>
+
+<section id="users">
+  <div class="row">
+    <table><tr><th>User (<code>user ls</code>)</th><th>Role</th><th></th></tr>
+      {% for u in users %}<tr><td>{{ u.user }}</td><td>{{ u.role }}</td><td>
+        <form class="inline" method="post" action="/admin/users"><input type="hidden" name="name" value="{{ u.user }}">
+          <select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option {{ 'selected' if r == u.role }}>{{ r }}</option>{% endfor %}</select>
+          <button class="secondary" name="action" value="role">Set role</button>
+          <input name="password" type="password" placeholder="new password" size="10"><button class="secondary" name="action" value="passwd">passwd</button>
+          <button class="danger" name="action" value="del" onclick="return confirm('Delete {{ u.user }}?')">Delete</button></form></td></tr>{% endfor %}
+    </table>
+    <form class="card" method="post" action="/admin/users">
+      <h2 style="margin-top:0"><code>user add</code></h2>
+      <p><input name="name" placeholder="name" required> <input name="password" type="password" placeholder="password" required></p>
+      <p><select name="role">{% for r in ['read', 'write', 'admin', 'replica'] %}<option>{{ r }}</option>{% endfor %}</select> <button name="action" value="add">Add</button></p>
+      <p class="muted">These are the database's users, on the primary (<code>config.yaml</code> is rewritten), not the shop's accounts. Deleting <code>shop</code> or <code>admin</code> breaks this app; deleting <code>repl</code> stops the replication at the replicas' next login.</p>
+    </form>
+  </div>
+</section>
+
+<section id="scripts">
+  <div class="card">
+    <p style="display:flex;gap:.5rem">
+      <form class="inline" method="post" action="/admin/script"><button name="action" value="load">script load shop</button></form>
+      <form class="inline" method="post" action="/admin/script" onsubmit="return confirm('Without the script, the checkout and the triggers stop working.')"><button class="danger" name="action" value="unload">script del shop</button></form>
+    </p>
+    <pre>{{ scripts|tojson(indent=2) }}</pre>
+    <p class="muted">Loaded from <code>shop.lua</code> at startup. Remove it, then try a checkout (code 602) or a negative price (accepted): the rules live in the script.</p>
+  </div>
+</section>
+
+<script>
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const tabs = document.querySelectorAll('[data-tab]');
+function show() {
+  const id = (location.hash || '#replication').slice(1);
+  tabs.forEach(t => t.classList.toggle('on', t.dataset.tab === id));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === id));
+}
+window.addEventListener('hashchange', show); show();
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+  if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+  return r.json();
+}
+
+async function refreshNodes() {
+  try {
+    const rows = (await api('/admin/api/nodes')).map(n => n.up
+      ? `<tr><td><span class="dot up"></span> ${esc(n.node)}</td><td>${esc(n.role)}</td>
+         <td>${n.role === 'replica' ? (n.connected ? '<span class="ok">connected</span> to ' + esc(n.primary) : '<span class="bad">disconnected</span>') : n.replicas + ' replica(s) streaming'}</td>
+         <td>${n.nextSeq}</td><td>${n.lag === undefined ? '' : (n.lag === 0 ? '<span class="ok">0</span>' : '<span class="bad">' + n.lag + '</span>')}</td>
+         <td>${n.keys}</td><td>${(n.diskBytes / 1024).toFixed(0)} KiB</td><td>${n.cacheHitRatio === null ? '–' : (n.cacheHitRatio * 100).toFixed(0) + ' %'}</td><td>${n.ms} ms</td></tr>`
+      : `<tr><td><span class="dot"></span> ${esc(n.node)}</td><td colspan="8" class="bad">${esc(n.error)}</td></tr>`);
+    const table = document.getElementById('nodes');
+    table.innerHTML = table.rows[0].outerHTML + rows.join('');
+  } catch (e) { /* the app may be restarting */ }
+}
+setInterval(refreshNodes, 1000); refreshNodes();
+
+async function replTest(writes, times = 1) {
+  const out = document.getElementById('replResults');
+  for (let i = 0; i < times; i++) {
+    const r = await api('/admin/api/replication-test', { writes });
+    const max = Math.max(r.primary_ms, ...Object.values(r.replicas).map(x => x.total_ms || 0), 0.01);
+    const bar = (label, ms, note) => `<div><span style="width:6rem">${label}</span><span class="b" style="width:${ms === null ? 0 : (ms / max) * 60}%"></span>
+      <span>${ms === null ? '<span class="bad">not up to date after 10 s</span>' : ms + ' ms'} <span class="muted">${note}</span></span></div>`;
+    out.insertAdjacentHTML('afterbegin', `<div class="bars card" style="margin-top:.75rem"><b>${writes.toLocaleString()} write(s)</b> · ${new Date().toLocaleTimeString()}
+      ${bar('primary', r.primary_ms, 'until the primary acknowledged')}
+      ${Object.entries(r.replicas).map(([n, x]) => bar(n, x.total_ms, x.after_ack_ms === null ? '' : 'up to date ' + x.after_ack_ms + ' ms after the acknowledgement')).join('')}</div>`);
+  }
+}
+
+async function runConsole(command) {
+  const node = document.getElementById('consoleNode').value;
+  const out = document.getElementById('consoleOut');
+  try {
+    const r = await api('/admin/api/console', { node, command });
+    const response = typeof r.response === 'string' ? r.response : JSON.stringify(r.response, null, 2);
+    out.insertAdjacentHTML('afterbegin', `<div style="margin-top:.75rem"><code>${esc(node)}&gt; ${esc(command)}</code>
+      <span class="${r.code === 0 ? 'ok' : 'bad'}">code ${r.code}</span> · ${r.affectedRows} row(s) · ${r.ms} ms<pre>${esc(response) || '<span class="muted">(empty)</span>'}</pre></div>`);
+  } catch (e) { out.insertAdjacentHTML('afterbegin', `<p class="bad">${esc(e.message)}</p>`); }
+  return false;
+}
+document.getElementById('consoleForm').addEventListener('submit', e => { e.preventDefault(); runConsole(document.getElementById('consoleCmd').value); });
+
+document.getElementById('keysForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const out = document.getElementById('keysOut');
+  try {
+    const node = document.getElementById('keysNode').value, prefix = document.getElementById('keysPrefix').value;
+    const r = await api(`/admin/api/keys?node=${encodeURIComponent(node)}&prefix=${encodeURIComponent(prefix)}`);
+    out.innerHTML = `<p>${r.count} key(s) on ${esc(node)}${r.count > r.keys.length ? ', the first ' + r.keys.length + ' shown' : ''}</p><table><tr><th>Key</th><th>Value</th><th>TTL</th></tr>` +
+      r.keys.map(k => `<tr><td><code>${esc(k.key)}</code></td><td><code>${esc(k.value).slice(0, 200)}</code></td><td>${k.ttl < 0 ? '–' : k.ttl + ' s'}</td></tr>`).join('') + '</table>';
+  } catch (err) { out.innerHTML = `<p class="bad">${esc(err.message)}</p>`; }
+});
+</script>
+{% endblock %}

@@ -26,7 +26,7 @@ namespace Zest {
     /// error it closes the link and tries again later; the database keeps serving reads meanwhile.
     ///
     /// Its position, the primary's historyId and the next sequence number, is kept in `<DbPath>/replication.state`. It
-    /// is written after each frame, once the local WAL holds its writes, so a restart resumes the stream. A write
+    /// is written once the local WAL holds the writes it counts, so a restart resumes the stream. A write
     /// applied twice after a crash does no harm: every replicated command sets an absolute state.
     class Replicator {
     public:
@@ -56,8 +56,11 @@ namespace Zest {
         void replicate(const std::stop_token& stop);
         /// Restores the snapshot that follows the header item of a full sync, then sets the position to its sequence number.
         void fullSync(const Item& header);
-        /// Runs the writes of one frame, syncs the WAL, then saves the position.
+        /// Runs the writes of one frame, then syncs the WAL and saves the position, unless more frames are already
+        /// waiting on the link (MAX_UNSYNCED events at most go unsynced): the primary sends small frames under load.
         void apply(const std::vector<Item>& items);
+        /// True if bytes from the primary are waiting to be read.
+        bool received();
 
         void connect();
         /// Sends one command as a request and returns the JSON object of its reply; throws unless its code is Success.
@@ -81,6 +84,7 @@ namespace Zest {
         static constexpr std::chrono::seconds SNAPSHOT_TIMEOUT{ 600 }; // the primary archives its database first
         static constexpr std::chrono::seconds MAX_BACKOFF{ 30 };
         static constexpr uint32_t MAX_FRAME_SIZE = 512 * 1024 * 1024;
+        static constexpr size_t MAX_UNSYNCED = 4096;
 
         ZestDB& db;
         const ReplicationSettings config;
@@ -95,6 +99,7 @@ namespace Zest {
 
         std::string historyId = "-";
         std::atomic<uint64_t> position{ 0 };
+        size_t unsynced = 0; // events applied since the last WAL sync
         std::atomic<bool> isConnected{ false };
 
         std::mutex sleepMtx;
