@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %} · Log in{% endblock %}
+{% block content %}
+<h1>Log in or create an account</h1>
+<div class="grid">
+  <form class="card" method="post" action="/login">
+    <h2 style="margin-top:0">Log in</h2>
+    <p><input name="name" placeholder="name" required></p>
+    <p><input name="password" type="password" placeholder="password" required></p>
+    <button>Log in</button>
+    <p class="muted">The account is read with <code>get account:&lt;name&gt;</code>, then a session is created with <code>setex session:&lt;id&gt; {{ 1800 }}</code>. The admin account is <b>admin / admin</b>.</p>
+  </form>
+  <form class="card" method="post" action="/register">
+    <h2 style="margin-top:0">New account</h2>
+    <p><input name="name" placeholder="name (a-z, 0-9, _)" pattern="[a-z0-9_]{3,20}" required></p>
+    <p><input name="password" type="password" placeholder="password" required></p>
+    <button>Create</button>
+    <p class="muted"><code>setnx account:&lt;name&gt;</code>: two people cannot take the same name, even at the same moment.</p>
+  </form>
+</div>
+{% endblock %}

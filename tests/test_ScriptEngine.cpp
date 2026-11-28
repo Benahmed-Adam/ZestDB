@@ -884,7 +884,7 @@ TEST_CASE_METHOD(ScriptFixture, "script reload of an empty folder unloads everyt
 class ExamplesFixture : public ScriptFixture {
 public:
     ExamplesFixture() {
-        const fs::path dir = fs::path(__FILE__).parent_path().parent_path() / "scripts_examples";
+        const fs::path dir = fs::path(__FILE__).parent_path().parent_path() / "examples" / "lua-scripts";
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() != ".lua") {
                 continue;

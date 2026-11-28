@@ -21,4 +21,4 @@ script reload bank
 call deposit "alice" "10000"
 ```
 
-**[Scripting guide: API, triggers, limits ->](../docs/scripting.md)**
+**[Scripting guide: API, triggers, limits ->](../../docs/scripting.md)**

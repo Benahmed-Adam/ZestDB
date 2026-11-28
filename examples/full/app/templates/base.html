@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZestShop{% block title %}{% endblock %}</title>
+<style>
+  :root { --ink: #1d2433; --muted: #6b7385; --line: #e3e6ec; --bg: #f7f8fa; --card: #fff; --accent: #d9480f; --ok: #2b8a3e; --bad: #c92a2a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  header { background: var(--card); border-bottom: 1px solid var(--line); }
+  header .bar, main, footer { max-width: 72rem; margin: 0 auto; padding: 0 1rem; }
+  header .bar { display: flex; gap: 1.25rem; align-items: center; height: 3.25rem; }
+  header .brand { font-weight: 700; color: var(--accent); margin-right: auto; }
+  a { color: var(--ink); }
+  nav a { text-decoration: none; } nav a:hover { text-decoration: underline; }
+  main { padding-top: 1.5rem; padding-bottom: 2rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 1rem; } h2 { font-size: 1.15rem; margin: 2rem 0 .75rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); }
+  table { width: 100%; border-collapse: collapse; background: var(--card); }
+  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: .8rem; color: var(--muted); font-weight: 600; }
+  input, select, button, textarea { font: inherit; padding: .35rem .55rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  button { cursor: pointer; background: var(--ink); color: #fff; border-color: var(--ink); }
+  button.secondary { background: #fff; color: var(--ink); }
+  button.danger { background: var(--bad); border-color: var(--bad); }
+  form.inline { display: inline-flex; gap: .35rem; align-items: center; flex-wrap: wrap; margin: 0; }
+  .muted { color: var(--muted); font-size: .85rem; }
+  .price { font-weight: 700; } .old { text-decoration: line-through; color: var(--muted); }
+  .tag { display: inline-block; padding: 0 .45rem; border-radius: 4px; font-size: .78rem; background: #fff4e6; color: var(--accent); }
+  .flash { padding: .6rem .8rem; border-radius: 6px; margin-bottom: 1rem; }
+  .flash.ok { background: #ebfbee; color: var(--ok); } .flash.err { background: #fff5f5; color: var(--bad); }
+  code, pre { font: 13px/1.45 ui-monospace, monospace; }
+  pre { background: #10151f; color: #e9edf5; padding: .75rem; border-radius: 6px; overflow: auto; max-height: 24rem; margin: .5rem 0 0; }
+  details.trace { margin-top: 2rem; } details.trace summary { cursor: pointer; color: var(--muted); }
+  details.trace td { font-size: .82rem; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+</style>
+{% block head %}{% endblock %}
+</head>
+<body>
+<header><div class="bar">
+  <a class="brand" href="/">ZestShop</a>
+  <nav>
+    <a href="/">Shop</a>
+    {% if user %}<a href="/cart">Cart</a> <a href="/orders">Orders</a>{% endif %}
+    {% if user and user.admin %}<a href="/admin">Admin</a>{% endif %}
+  </nav>
+  {% if user %}
+    <span class="muted" title="session:&lt;id&gt; has a TTL, renewed by `expire` on every page">{{ user.name }} · session {{ user.session_ttl }} s</span>
+    <form class="inline" method="post" action="/logout"><button class="secondary">Log out</button></form>
+  {% else %}<a href="/login">Log in</a>{% endif %}
+</div></header>
+<main>
+  {% if msg %}<div class="flash ok">{{ msg }}</div>{% endif %}
+  {% if err %}<div class="flash err">{{ err }}</div>{% endif %}
+  {% block content %}{% endblock %}
+  <details class="trace">
+    <summary>ZestDB commands sent for this page ({{ commands|length }})</summary>
+    <table>
+      <tr><th>Node</th><th>Command</th><th>Code</th><th>Round trip</th></tr>
+      {% for c in commands %}<tr><td>{{ c.node }}</td><td><code>{{ c.command }}</code></td>
+        <td class="{{ 'ok' if c.code == 0 else 'bad' }}">{{ c.code }}</td><td>{{ c.ms }} ms</td></tr>{% endfor %}
+    </table>
+    <p class="muted">Commands sent in one batch share one round trip.</p>
+  </details>
+</main>
+</body>
+</html>

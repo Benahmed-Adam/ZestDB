@@ -60,12 +60,13 @@ These results are from one run on a single machine, with client and server side 
 | [Commands](docs/commands.md) | Every command and its options |
 | [Configuration](docs/configuration.md) | `config.yaml`, users and roles, replication |
 | [Network protocol](docs/protocol.md) | Framing, authentication, responses |
-| [Lua scripting](docs/scripting.md) | Functions, triggers, API ([examples](scripts_examples/)) |
+| [Lua scripting](docs/scripting.md) | Functions, triggers, API ([examples](examples/lua-scripts/)) |
 | [Return codes](docs/return-codes.md) | Every response code |
 | [Operations](docs/operations.md) | Docker, archives, replication, monitoring, logging |
 | [Architecture](docs/architecture.md) | How the storage engine works |
 | [Building and testing](docs/building.md) | Dependencies, Windows build, tests, CI, branches |
 | [Benchmarks](docs/benchmarks.md) | Full results and how to run them |
+| [Examples](examples/) | Lua scripts, a FastAPI app, Prometheus and Grafana, replication, and a full shop with an admin panel |
 
 ## License
 

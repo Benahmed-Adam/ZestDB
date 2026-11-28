@@ -72,7 +72,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | ZestDB commands | `tests/test_ZestDB_Commands.cpp` |
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
-| Lua scripting, including every file of `scripts_examples/` | `tests/test_ScriptEngine.cpp` |
+| Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
 
 ```bash
 make tests
@@ -193,6 +193,6 @@ The branch must be up to date with its target, and only merge commits are allowe
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 unit tests
-├── scripts_examples/             # Lua script examples
+├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full)
 └── benchmark/                    # Python benchmark scripts and results
 ```

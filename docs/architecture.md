@@ -92,7 +92,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - **History id.** Each run of the primary, and each `restore`, draws a random `historyId`. A replica whose id differs gets a full sync, since sequence numbers restart once the WAL is cleared.
 - **Replica side.**
   - The `Replicator` thread applies each received record as the WAL replay does: no trigger, and no check of the value or of read-only mode. It still logs the record in its own WAL.
-  - After each frame, the replicator syncs the WAL, then writes its position to `replication.state`.
+  - Once no more frames are waiting on the link, or after 4096 records, the replicator syncs the WAL, then writes its position to `replication.state`. Under load the primary sends many small frames, and one sync then covers them all.
   - Writes from the replica's own clients are refused.
 - The wire format is in [the protocol](protocol.md#replication-handshake).
 
