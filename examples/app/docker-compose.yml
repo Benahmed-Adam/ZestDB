@@ -1,8 +1,8 @@
-# A FastAPI link shortener on ZestDB. From this folder: docker compose up --build, then open http://localhost:8000
+# A FastAPI link shortener on ZestDB.
 services:
   zestdb:
     build: ../..
-    image: zestdb:local
+    image: benahmedadam/zestdb
     stdin_open: true # docker compose attach zestdb opens the REPL
     tty: true
     volumes:

@@ -18,6 +18,7 @@ Complete scripts for real cases are in [`examples/lua-scripts/`](../examples/lua
 | [`sessions.lua`](../examples/lua-scripts/sessions.lua) | `zest.setnx`, `zest.expire` |
 | [`locks.lua`](../examples/lua-scripts/locks.lua) | `zest.setnx` with a TTL |
 | [`maintenance.lua`](../examples/lua-scripts/maintenance.lua) | `zest.keys`, `zest.count`, `zest.ttl`, `zest.persist`, varargs |
+| [`api.lua`](../examples/lua-scripts/api.lua) | `zest.call` to reuse the functions of other scripts, `pcall` to release a lock when a call fails |
 
 ## Loading a script
 
@@ -64,6 +65,7 @@ While a file is being loaded, it may only call `register_function` and `register
 | `zest.cas(key, expected, value)` | `true` if the value was replaced |
 | `zest.count([mode, pattern])` | The number of live keys |
 | `zest.keys([mode, pattern [, lim]])` | A table of keys, sorted; with `lim` (a positive number), the `lim` smallest ones |
+| `zest.call(name, ...)` | Runs the function `name`, which another script may have registered, as `call name ...` does: the arguments are converted with `tostring`, and the result is the response, a string (`""` for `nil`). An unknown function fails with code `602`. Calls nested more than 16 levels stop with `604`. |
 | `zest.caller()` | The client that sent the command, as `{ user = "bob", role = "write" }`, or `nil` for a write the server makes on its own. Commands typed in the server's REPL come from `{ user = "ZestLocalAdmin", role = "admin" }`. It cannot be called while loading. |
 | `zest.log(message [, level])` / `print(...)` | Writes to the server log. The `level` is `debug`, `info` (default), `warning` or `error`; `print` logs at info. |
 
@@ -105,13 +107,13 @@ Some behaviours to know:
 - **A trigger without `mode` and `pattern`** runs Lua on every write of its event.
 - **Each write made by a trigger is logged in the WAL** as its own effect. When the WAL is replayed after a crash, the triggers are not run again.
 - **An `after` trigger cannot undo the write.** If it fails, the command returns its error, but the write stays.
-- **Triggers that keep firing each other stop after 16 levels**, with code `604`.
+- **Triggers and `zest.call` that keep firing each other stop after 16 levels**, with code `604`. The count covers both: a function that calls another, whose write fires a trigger, is at level 3.
 
 ## Limits and sandbox
 
 - **What scripts can use:** `string` (without `string.dump`), `table`, `math` and `utf8`, plus the base functions. They have no `io`, `os`, `package`, `require`, `debug`, `dofile`, `loadfile` or `collectgarbage`. `load` only accepts text, never bytecode.
 - **No clock:** to measure time, use a key's TTL, as [`rate_limit.lua`](../examples/lua-scripts/rate_limit.lua) does.
-- **Instructions:** each command may run about 20 million Lua instructions.
+- **Instructions:** each command may run about 20 million Lua instructions, shared by every function and trigger it runs, `zest.call` included.
 - **Memory:** each server thread's Lua state may use 64 MB.
 - **What happens past a limit:** the script stops with code `604`.
 - **Global variables** are neither shared between server threads nor kept after a reload. Keep any state in the database.

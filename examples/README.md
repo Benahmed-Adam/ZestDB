@@ -2,16 +2,17 @@
 
 | Folder | What it shows |
 | --- | --- |
-| [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks |
+| [`lua-scripts/`](lua-scripts/) | Lua functions and triggers for real cases: validation, audit, secondary index, bank transfers, rate limits, sessions, locks, and an API built from them with `zest.call` |
 | [`app/`](app/) | A FastAPI web app on ZestDB (a link shortener), with its Docker Compose file |
 | [`monitoring/`](monitoring/) | ZestDB scraped by Prometheus, with a ready-made Grafana dashboard |
 | [`replication/`](replication/) | One primary and two replicas |
 | [`full/`](full/) | All of it together: a shop that uses almost every command, an admin panel that watches and queries the replicas, Prometheus and Grafana |
 
-Each Compose example builds the server from this repository (`build: ../..`), so it runs the code you have checked out. Run it from its folder:
+Each Compose example runs the image published on Docker Hub, `benahmedadam/zestdb`. With `--build`, it builds the server from this repository instead (`build: ../..`), to run the code you have checked out, and tags it with the same name. Run it from its folder:
 
 ```bash
-docker compose up --build        # Ctrl+C stops it
+docker compose up                # pulls the image; Ctrl+C stops it
+docker compose up --build        # builds the image from this repository
 docker compose down -v           # removes the containers and their data
 ```
 
