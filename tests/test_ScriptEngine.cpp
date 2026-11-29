@@ -1142,6 +1142,40 @@ TEST_CASE_METHOD(ScriptFixture, "limits return a message saying which limit was 
     REQUIRE(contains(loop.response, "nested more than 16 levels"));
 }
 
+TEST_CASE_METHOD(ScriptFixture, "zest.call runs a function of another script", "[scripts][call]") {
+    REQUIRE(load("math", R"lua(
+        zest.register_function("add", function(a, b) return tonumber(a) + tonumber(b) end)
+        zest.register_function("count_args", function(...) return select("#", ...) end)
+        zest.register_function("nothing", function() end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(load("app", R"lua(
+        zest.register_function("total", function(x) return zest.call("add", x, 2.5) .. "|" .. zest.call("count_args") .. "|" .. zest.call("nothing") .. "|" .. type(zest.call("add", 1, 1)) end)
+        zest.register_function("flag", function() return zest.call("count_args", true, "x", 3) end)
+        zest.register_function("missing", function() return zest.call("nope") end)
+        zest.register_function("caught", function() local ok, err = pcall(zest.call, "nope") return tostring(ok) .. " " .. err end)
+        zest.register_function("forever", function() return zest.call("forever") end)
+    )lua")
+                .code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd(R"(call total "4")").response == "6.5|0||string");
+    REQUIRE(db->execCmd("call flag").response == "3");
+
+    auto missing = db->execCmd("call missing");
+    REQUIRE(missing.code == ResultType::Code::ScriptError);
+    REQUIRE(contains(missing.response, "code 602"));
+    REQUIRE(contains(db->execCmd("call caught").response, "false"));
+
+    auto forever = db->execCmd("call forever");
+    INFO(forever.response);
+    REQUIRE(forever.code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(contains(forever.response, "nested more than 16 levels"));
+
+    auto loading = load("early", R"lua(zest.call("add", 1, 2))lua");
+    REQUIRE(loading.code == ResultType::Code::ScriptError);
+    REQUIRE(contains(loading.response, "cannot be called while the script loads"));
+}
+
 TEST_CASE_METHOD(ScriptFixture, "load errors return their message", "[scripts][errors]") {
     auto syntax = load("bad", "zest.register_function(\"f\", function() return end");
     REQUIRE(syntax.code == ResultType::Code::ScriptError);

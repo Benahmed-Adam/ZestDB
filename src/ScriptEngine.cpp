@@ -766,6 +766,19 @@ namespace Zest {
             }
             return sol::as_table(nlohmann::json::parse(r.response).get<std::vector<std::string>>());
         });
+
+        zest.set_function("call", [this, &ctx, requireRun](const std::string& name, sol::variadic_args va) {
+            requireRun("call");
+            std::vector<std::string> args;
+            for (const auto& arg : va) {
+                args.push_back(ctx.tostring(arg).get<std::string>());
+            }
+            ResultType r = this->db.call(name, args);
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return r.response;
+        });
     }
 
     std::vector<std::string> ScriptEngine::matchingTriggers(TriggerPhase phase, TriggerEvent event, std::string_view key) const {
