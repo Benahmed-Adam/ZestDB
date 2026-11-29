@@ -661,6 +661,8 @@ TEST_CASE_METHOD(SessionFixture, "A replica that reconnects gets the writes it m
     for (int i = 0; i < 3000; i++) {
         REQUIRE(db->execCmd(std::format(R"(s k{} "v")", i), Role::Write, false).code == ResultType::Code::Success);
     }
+    // Synced here, or the group commit of the next request would, within the client's timeout: slow on Windows runners
+    REQUIRE(db->syncWAL());
     ReplicaClient r;
     startStreaming(*db, r, from);
     auto events = r.events(3000);
