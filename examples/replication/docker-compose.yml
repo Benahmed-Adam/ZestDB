@@ -1,7 +1,7 @@
 # One primary and two replicas. From this folder: docker compose up --build
 x-zestdb: &zestdb
   build: ../..
-  image: zestdb:local
+  image: benahmedadam/zestdb
   stdin_open: true # docker attach <container> opens the REPL
   tty: true
 

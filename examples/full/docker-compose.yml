@@ -1,8 +1,7 @@
 # Everything together: a primary, two replicas, the ZestShop web app with its admin panel, Prometheus and Grafana.
-# From this folder: docker compose up --build, then open http://localhost:8000 (admin account: admin/admin)
 x-zestdb: &zestdb
   build: ../..
-  image: zestdb:local
+  image: benahmedadam/zestdb
   stdin_open: true # docker compose attach <node> opens the REPL
   tty: true
 

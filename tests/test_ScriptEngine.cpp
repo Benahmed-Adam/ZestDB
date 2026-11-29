@@ -910,7 +910,7 @@ public:
 };
 
 TEST_CASE_METHOD(ExamplesFixture, "every example script loads together with the others", "[scripts][examples]") {
-    REQUIRE(loadedCount == 9);
+    REQUIRE(loadedCount == 10);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example getting_started", "[scripts][examples]") {
@@ -1020,6 +1020,36 @@ TEST_CASE_METHOD(ExamplesFixture, "example locks", "[scripts][examples]") {
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "released");
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "free");
     REQUIRE(call(R"(call lock_acquire "report" "worker-2" "300")") == "acquired");
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example api", "[scripts][examples]") {
+    call(R"(call session_open "tok-1" "alice" "1800")");
+    call(R"(call deposit "alice" "10000")");
+    REQUIRE(call(R"(call api_transfer "tok-1" "bob" "2500")") == "7500");
+    REQUIRE(call(R"(call balance "bob")") == "2500");
+    REQUIRE(call(R"(call api_balance "tok-1")") == "7500");
+
+    auto anonymous = db->execCmd(R"(call api_transfer "bad" "bob" "1")");
+    REQUIRE(anonymous.code == ResultType::Code::ScriptError);
+    REQUIRE(anonymous.response == "not logged in");
+
+    auto poor = db->execCmd(R"(call api_transfer "tok-1" "bob" "999999")");
+    REQUIRE(poor.code == ResultType::Code::ScriptError);
+    REQUIRE(poor.response.ends_with("insufficient funds"));
+    REQUIRE(call(R"(call lock_owner "account:alice")").empty());
+
+    call(R"(call lock_acquire "account:alice" "other" "60")");
+    REQUIRE(db->execCmd(R"(call api_transfer "tok-1" "bob" "1")").response == "another transfer from this account is in progress");
+    call(R"(call lock_release "account:alice" "other")");
+
+    call(R"(call reset_limit "api:alice")");
+    for (int i = 0; i < 10; i++) {
+        call(R"(call api_transfer "tok-1" "bob" "1")");
+    }
+    auto limited = db->execCmd(R"(call api_transfer "tok-1" "bob" "1")");
+    REQUIRE(limited.code == ResultType::Code::ScriptError);
+    REQUIRE(limited.response.starts_with("too many requests"));
+    REQUIRE(call(R"(call api_balance "tok-1")") == "7490");
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example maintenance", "[scripts][examples]") {
