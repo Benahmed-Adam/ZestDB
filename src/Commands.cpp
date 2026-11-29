@@ -220,7 +220,7 @@ namespace Zest {
         out.line = sv;
 
         static const std::unordered_map<std::string_view, std::string_view> aliases = {
-            { "get", "g" }, { "set", "s" }, { "del", "d" }, { "getby", "gb" }, { "setby", "sb" }, { "delby", "db" }, { "flush", "f" }, { "reload", "r" }, { "help", "h" },
+            { "get", "g" }, { "set", "s" }, { "del", "d" }, { "getby", "gb" }, { "setby", "sb" }, { "delby", "db" }, { "flush", "f" }, { "reload", "r" }, { "help", "h" }, { "stats", "info" },
         };
         out.name = toLowerStr(out.words[0]);
         if (auto it = aliases.find(out.name); it != aliases.end()) {
@@ -251,6 +251,8 @@ namespace Zest {
             { "count", { &ZestDB::cmdCount, Access::Read, Locking::Shared } },
             { "keys", { &ZestDB::cmdKeys, Access::Read, Locking::Shared } },
             { "h", { &ZestDB::cmdHelp, Access::Read, Locking::Shared } },
+            { "info", { &ZestDB::cmdInfo, Access::Read, Locking::Shared } },
+            { "user", { &ZestDB::cmdUser, Access::Admin, Locking::Exclusive } },
             { "f", { &ZestDB::cmdFlush, Access::Admin, Locking::None } },
             { "r", { &ZestDB::cmdReload, Access::Admin, Locking::Exclusive } },
             { "scfg", { &ZestDB::cmdSetConfig, Access::Admin, Locking::Exclusive } },
@@ -276,8 +278,12 @@ namespace Zest {
             return { ResultType::Code::UnknownCommand };
         }
         const CommandSpec& spec = it->second;
-        if ((spec.access == Access::Write && role == Role::Read) || (spec.access == Access::Admin && role != Role::Admin)) {
+        if (role == Role::Replica || (spec.access == Access::Write && role == Role::Read) || (spec.access == Access::Admin && role != Role::Admin)) {
             return { ResultType::Code::PermissionDenied };
+        }
+        // A replica takes its data from its primary only; `replicator` is set before any client connects
+        if (this->replicator && !this->unchecked() && (spec.access == Access::Write || cmd.name == "restore")) {
+            return { ResultType::Code::ReplicaReadOnly };
         }
 
         // `reload` and `scfg` replace the settings: no other command may run meanwhile. `flush`, `save` and `restore`
@@ -290,13 +296,28 @@ namespace Zest {
             sharedLock.lock();
         }
 
+        // Without triggers or replicas, setby / delby are logged as one record: no other write may come between them
+        // and it. Otherwise each key they touch is logged on its own (cmd.rowsLogged).
+        const bool setOrDelBy = cmd.name == "sb" || cmd.name == "db";
+        bool loggedAsOne = setOrDelBy && !this->logsRows();
+        std::vector<std::unique_lock<std::mutex>> order;
+        if (loggedAsOne) {
+            order = this->shardManager->lockAllWrites();
+            if (this->logsRows()) { // the replication log started meanwhile
+                order.clear();
+                loggedAsOne = false;
+            }
+        }
+        cmd.rowsLogged = setOrDelBy && !loggedAsOne;
+
         ResultType result = (this->*spec.handler)(cmd);
 
         if (!this->replaying.load() && spec.access == Access::Write) {
             bool walOk = true;
-            if (result.code == ResultType::Code::Success && (cmd.name == "sb" || cmd.name == "db") && !cmd.rowsLogged) {
+            if (result.code == ResultType::Code::Success && loggedAsOne) {
                 walOk = this->appendToWAL(std::string(cmd.words[1]), command);
             }
+            order.clear();
             if (syncWal) {
                 walOk = this->shardManager->syncWAL() && walOk;
             }
@@ -492,7 +513,6 @@ namespace Zest {
     ResultType ZestDB::cmdSetBy(Command& c) {
         const std::vector<std::string_view>& words = c.words;
         const std::string_view sv = c.line;
-        bool& rowsLogged = c.rowsLogged;
         ResultType result = { ResultType::Code::InternalError };
         if (words.size() < 4) {
             result.code = ResultType::Code::MissingValue;
@@ -521,8 +541,7 @@ namespace Zest {
                     result.code = ResultType::Code::InvalidRegex;
                 } else {
                     valid.limit = limit;
-                    rowsLogged = this->scripted();
-                    result = this->setBy(valid, value, rowsLogged);
+                    result = this->setBy(valid, value, c.rowsLogged);
                 }
             }
         }
@@ -531,7 +550,6 @@ namespace Zest {
 
     ResultType ZestDB::cmdDelBy(Command& c) {
         const std::vector<std::string_view>& words = c.words;
-        bool& rowsLogged = c.rowsLogged;
         ResultType result = { ResultType::Code::InternalError };
         if (words.size() < 3) {
             result.code = ResultType::Code::MissingPattern;
@@ -552,8 +570,7 @@ namespace Zest {
                 result.code = ResultType::Code::InvalidMode;
             } else {
                 valid.limit = limit;
-                rowsLogged = this->scripted();
-                result = this->delBy(valid, rowsLogged);
+                result = this->delBy(valid, c.rowsLogged);
             }
         }
         return result;
@@ -616,21 +633,71 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::cmdHelp([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdHelp(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         result.code = ResultType::Code::Success;
         result.response = this->help();
         return result;
     }
 
-    ResultType ZestDB::cmdFlush([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdUser(Command& c) {
+        const std::vector<std::string_view>& words = c.words;
+        const std::string_view sv = c.line;
+        if (words.size() < 2) {
+            return { ResultType::Code::MissingArguments };
+        }
+        const std::string sub = toLowerStr(words[1]);
+        if (sub == "ls" && words.size() == 2) {
+            return this->listUsers();
+        }
+        if (sub != "add" && sub != "passwd" && sub != "role" && sub != "del") {
+            return { ResultType::Code::UnknownCommand };
+        }
+        if (words.size() < 3 || (sub != "del" && words.size() < 4)) {
+            return { ResultType::Code::MissingArguments };
+        }
+        const std::string name(words[2]);
+        if (sub == "del") {
+            return words.size() == 3 ? this->deleteUser(name) : ResultType{ ResultType::Code::InvalidUserName };
+        }
+        if (sub == "role") {
+            return words.size() == 4 ? this->setUserRole(name, std::string(words[3])) : ResultType{ ResultType::Code::InvalidRole };
+        }
+
+        // add / passwd: a quoted password, then for add an optional role
+        auto pos = static_cast<size_t>(words[3].data() - sv.data());
+        std::string password;
+        if (!readQuoted(sv, pos, password)) {
+            return { ResultType::Code::InvalidValueFormat };
+        }
+        if (password.empty()) {
+            return { ResultType::Code::EmptyValue };
+        }
+        std::string_view rest = sv.substr(pos);
+        const size_t first = rest.find_first_not_of(" \t");
+        rest = first == std::string_view::npos ? std::string_view{} : rest.substr(first, rest.find_last_not_of(" \t") - first + 1);
+        if (sub == "passwd") {
+            return rest.empty() ? this->setUserPassword(name, password) : ResultType{ ResultType::Code::InvalidValueFormat };
+        }
+        return this->addUser(name, password, std::string(rest));
+    }
+
+    ResultType ZestDB::cmdInfo(Command& c) {
+        (void)c;
+        return this->info();
+    }
+
+    ResultType ZestDB::cmdFlush(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         this->flush();
         result.code = ResultType::Code::Success;
         return result;
     }
 
-    ResultType ZestDB::cmdReload([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdReload(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         result = this->reloadConfig();
         return result;
@@ -785,7 +852,8 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::cmdGetConfig([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdGetConfig(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         result.code = ResultType::Code::Success;
         result.response = this->getConfig();
@@ -803,7 +871,8 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::cmdSave([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdSave(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         if (this->createArchive()) {
             result.code = ResultType::Code::Success;
@@ -814,7 +883,8 @@ namespace Zest {
         return result;
     }
 
-    ResultType ZestDB::cmdListSaves([[maybe_unused]] Command& c) {
+    ResultType ZestDB::cmdListSaves(Command& c) {
+        (void)c;
         ResultType result = { ResultType::Code::InternalError };
         result = this->listSaves();
         return result;
@@ -909,6 +979,12 @@ namespace Zest {
         oss << "save                                   - Create a zip archive of the database" << "\n";
         oss << "restore <archive.zip>                  - Replace the database with an archive of ArchiveStoragePath" << "\n";
         oss << "lsaves                                 - List the archives of ArchiveStoragePath, oldest first" << "\n";
+        oss << "info (or stats)                        - Number of keys, size on disk, cache hit ratio, last archive" << "\n";
+        oss << "user add <name> \"<password>\" [role]    - Create a user (role: read, write (default) or admin)" << "\n";
+        oss << "user passwd <name> \"<password>\"        - Change a password and close the user's connections" << "\n";
+        oss << "user role <name> <role>                - Change the role of a user" << "\n";
+        oss << "user del <name>                        - Delete a user and close its connections" << "\n";
+        oss << "user ls                                - List the users and their roles" << "\n";
         oss << "script load <name> \"<lua code>\"        - Save a Lua script and register its functions and triggers" << "\n";
         oss << "script del <name>                      - Remove a script with its functions and triggers" << "\n";
         oss << "script reload <name>                   - Reload DbPath/scripts/<name>.lua after editing it on disk" << "\n";

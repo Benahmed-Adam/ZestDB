@@ -25,7 +25,7 @@ ZestDB follows a layered design where each layer is independently testable:
           +---------------+-----+---------------+
 ```
 
-- `ZestDB` is the main facade: it parses commands, applies validation rules, and coordinates shards. It also owns the HTTP server and the background flush/archive threads.
+- `ZestDB` is the main facade: it parses commands, applies validation rules, and coordinates shards. It also owns the HTTP server and the background flush/archive threads. Its code is split by concern: `Commands.cpp` (parsing, and a table that maps each command name to its handler, required role and locking), `Config.cpp`, `Archive.cpp` and `Auth.cpp`.
 - `ScriptEngine` holds the Lua scripts, their functions and triggers, with one Lua state per server thread (see [scripting](scripting.md)).
 - `ShardManager` routes each key to a shard by hash and parallelizes bulk operations over the thread pool.
 - Each `Shard` owns a self-contained storage engine (index, segments, cache, WAL) and a background compactor thread.
@@ -39,6 +39,7 @@ ZestDB follows a layered design where each layer is independently testable:
 - Global flush thread: periodic disk synchronization.
 - Global archive (save) thread: periodic database zipping.
 - Thread pool: parallel execution of bulk `getBy`/`setBy`/`delBy` operations.
+- Replicator thread, on a replica only: the link to the primary (see [replication](#replication)).
 - Shared-mutex (`shared_mutex`) per shard allows concurrent reads while serializing writes.
 
 ## Sharding
@@ -75,9 +76,25 @@ ZestDB follows a layered design where each layer is independently testable:
 - Every successful write is appended to a WAL file, which guarantees durability across unexpected shutdowns.
 - Writes are journaled as their effect, not as the command: `setex` / `expire` as an absolute date (`setexat` / `expireat`), and `incr`, `setnx`, `cas` and values changed by a script trigger as the value they wrote. Replaying the WAL therefore gives the same state, without running any trigger again.
 - Optional `fsyncOnWrite` to force a synchronous fsync after every write.
+- Each shard has a write order lock, held from a write until its record is appended. So the records of one key are numbered in the order its writes were applied, even when they come from several threads. A `setby` / `delby` logged as one record holds the locks of every shard. Triggers run after the lock is released.
 - On startup, WAL entries are collected, sorted by sequence number, and replayed to rebuild the in-memory state, after which the WAL is cleared.
 - The WAL is flushed and cleared together with the index and segments during a flush cycle.
 - The WAL file starts with a versioned header (`ZWAL`), and every record carries a CRC-32. The replay of a shard's WAL stops at the first record that is cut short or fails its checksum, since the records after it may depend on it.
+
+## Replication
+
+- **Primary side.**
+  - The writes go to a `ReplicationLog`, an in-memory circular buffer of `historySize` WAL records. Each record carries its WAL sequence number.
+  - The log stays off until a replica first connects. Then every write is pushed to it in `appendToWAL`, under the write order lock, so the log keeps the WAL's order.
+  - Each replica's session sends the records from its own cursor and is woken after each push. A slow replica only delays itself. A replica that falls out of the buffer is disconnected.
+  - Pushing a record never waits for the network.
+- **Full sync.** A new or lagging replica gets a fresh archive, made like `save`, along with the sequence number of the first write it does not hold. The stream then starts from that number.
+- **History id.** Each run of the primary, and each `restore`, draws a random `historyId`. A replica whose id differs gets a full sync, since sequence numbers restart once the WAL is cleared.
+- **Replica side.**
+  - The `Replicator` thread applies each received record as the WAL replay does: no trigger, and no check of the value or of read-only mode. It still logs the record in its own WAL.
+  - Once no more frames are waiting on the link, or after 4096 records, the replicator syncs the WAL, then writes its position to `replication.state`. Under load the primary sends many small frames, and one sync then covers them all.
+  - Writes from the replica's own clients are refused.
+- The wire format is in [the protocol](protocol.md#replication-handshake).
 
 ## Durability and background maintenance
 
@@ -103,9 +120,9 @@ The database directory (`DbPath`) is organized as follows:
 
 ### On-disk formats
 
-- **Index**: an append-only log of records, each a packed header (`klen`, `offset`, `segmentId`, `size`, `isTombstone`, `expiresAt`) followed by the key bytes; the last record of a key wins.
-- **Segments**: raw concatenated values, referenced by offset and size from the index.
-- **WAL**: length-prefixed commands followed by a sequence number and a newline, sorted by sequence number on replay.
+- **Index**: the header `ZIDX` and a version byte, then an append-only log of records, each a packed header (`crc`, `klen`, `offset`, `segmentId`, `size`, `flags`, `expiresAt`, `valueCrc`) followed by the key bytes. `crc` is the CRC-32 of the rest of the record, `valueCrc` the CRC-32 of the value bytes in the segment, and `flags` marks tombstones. The last record of a key wins.
+- **Segments**: concatenated values, each a zstd frame or the raw value, referenced by offset and size from the index.
+- **WAL**: the header `ZWAL` and a version byte, then records made of a length, a CRC-32 (of the length, the command and the sequence number), the command and its sequence number. The records of every shard are sorted by sequence number on replay.
 
 ### Lifecycle
 

@@ -43,6 +43,8 @@ namespace Zest {
                 return "write";
             case Role::Admin:
                 return "admin";
+            case Role::Replica:
+                return "replica";
             }
             return "unknown";
         }
@@ -86,7 +88,7 @@ namespace Zest {
 
         /// Turns the failed result of a ZestDB call made by a script into a Lua error (sol2 converts the exception).
         /// A limit keeps its message, so the outer call still reports ScriptLimitExceeded.
-        [[noreturn]] void fail(const ResultType& result) {
+        void fail(const ResultType& result) {
             if (result.code == ResultType::Code::ScriptLimitExceeded) {
                 throw std::runtime_error(result.response.empty() ? std::string(LIMIT_MARK) : result.response);
             }
@@ -763,6 +765,19 @@ namespace Zest {
                 fail(r);
             }
             return sol::as_table(nlohmann::json::parse(r.response).get<std::vector<std::string>>());
+        });
+
+        zest.set_function("call", [this, &ctx, requireRun](const std::string& name, sol::variadic_args va) {
+            requireRun("call");
+            std::vector<std::string> args;
+            for (const auto& arg : va) {
+                args.push_back(ctx.tostring(arg).get<std::string>());
+            }
+            ResultType r = this->db.call(name, args);
+            if (r.code != ResultType::Code::Success) {
+                fail(r);
+            }
+            return r.response;
         });
     }
 

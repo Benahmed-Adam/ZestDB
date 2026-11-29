@@ -11,7 +11,7 @@ No library has to be installed: on the first build, CMake (`FetchContent`) downl
 | --- | --- | --- |
 | OpenSSL | system 3.x, else 3.5.9 (via openssl-cmake 4.1.0) | TLS, SHA-256 |
 | Asio (standalone) | 1.38.2 | TCP/SSL server |
-| libzip + zlib | 1.12.1 + 1.3.2 | archives |
+| libzip + zlib | 1.12.1 + 1.3.2 | archives; zlib also computes the CRC-32 checksums |
 | libzippp | 7.1-1.10.1 | archives (C++ wrapper) |
 | zstd | 1.5.7 | value compression |
 | Lua | 5.4.8 | scripting (compiled as C++, so Lua errors unwind as C++ exceptions) |
@@ -62,6 +62,9 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | WAL | `tests/test_WAL.cpp` |
 | LRU cache | `tests/test_LRUCache.cpp` |
 | Thread pool | `tests/test_ThreadPool.cpp` |
+| Rate limiter | `tests/test_RateLimiter.cpp` |
+| Replication log | `tests/test_ReplicationLog.cpp` |
+| Replication, end to end (primary and replicas in one process) | `tests/test_Replication.cpp` |
 | Performance monitoring | `tests/test_PerfMonitoring.cpp` |
 | Logger | `tests/test_Logger.cpp` |
 | Server protocol | `tests/test_Server_Protocol.cpp` |
@@ -69,7 +72,7 @@ The project ships a test suite built with Catch2, covering every subsystem:
 | ZestDB commands | `tests/test_ZestDB_Commands.cpp` |
 | ZestDB utilities | `tests/test_ZestDB_Utils.cpp` |
 | ZestDB validation | `tests/test_ZestDB_Validation.cpp` |
-| Lua scripting, including every file of `scripts_examples/` | `tests/test_ScriptEngine.cpp` |
+| Lua scripting, including every file of `examples/lua-scripts/` | `tests/test_ScriptEngine.cpp` |
 
 ```bash
 make tests
@@ -146,11 +149,11 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
 
 `main` and `dev` are protected by two repository rulesets:
 - no direct push: every change goes through a pull request (no approval required);
-- the checks `build`, `build-windows`, `docker`, `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` must pass (`coverage` is informative);
+- the checks must pass: `build`, `build-windows` and `docker` on both, plus `format`, `clang-tidy`, `sanitize-asan` and `sanitize-tsan` on `dev` (`coverage` is informative);
 - review threads must be resolved;
 - no force-push, no deletion.
 
-Into `main`, the branch must be up to date with `main` and only merge commits are allowed. This keeps `main` and `dev` sharing their history, which squashing would break. Into `dev`, merge commits and squash merges are both allowed.
+The branch must be up to date with its target, and only merge commits are allowed. This keeps `main` and `dev` sharing their history, which squashing would break.
 
 ## Project structure
 
@@ -168,6 +171,10 @@ Into `main`, the branch must be up to date with `main` and only merge commits ar
 │   ├── Config.cpp                # loading, reloading and changing the configuration
 │   ├── Archive.cpp               # archive creation, restore and listing
 │   ├── Auth.cpp                  # tokens, roles, lockout, address filter
+│   ├── Metrics.cpp               # Prometheus metrics served at /metrics
+│   ├── RateLimiter.{hpp,cpp}     # per-user token buckets (rate and bandwidth limits)
+│   ├── ReplicationLog.{hpp,cpp}  # primary: in-memory history of writes for the replicas
+│   ├── Replicator.{hpp,cpp}      # replica: link to the primary, full sync, stream
 │   ├── ScriptEngine.{hpp,cpp}    # Lua scripts, functions and triggers
 │   ├── Server.{hpp,cpp}          # Asio TCP/SSL server and protocol
 │   ├── Settings.hpp              # settings, result codes, validation rules
@@ -182,9 +189,10 @@ Into `main`, the branch must be up to date with `main` and only merge commits ar
 │   ├── ThreadPool.{hpp,cpp}      # parallel task execution
 │   ├── Logger.{hpp,cpp}          # multi-level colored logging
 │   ├── File.hpp                  # fsync helper
+│   ├── Checksum.hpp              # CRC-32 helper (zlib)
 │   ├── main.cpp                  # entry point, REPL, signal handling
 │   └── lib/                      # vendored third-party headers
 ├── tests/                        # Catch2 unit tests
-├── scripts_examples/             # Lua script examples
+├── examples/                     # Lua scripts, Docker Compose examples (app, monitoring, replication, full)
 └── benchmark/                    # Python benchmark scripts and results
 ```

@@ -884,7 +884,7 @@ TEST_CASE_METHOD(ScriptFixture, "script reload of an empty folder unloads everyt
 class ExamplesFixture : public ScriptFixture {
 public:
     ExamplesFixture() {
-        const fs::path dir = fs::path(__FILE__).parent_path().parent_path() / "scripts_examples";
+        const fs::path dir = fs::path(__FILE__).parent_path().parent_path() / "examples" / "lua-scripts";
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() != ".lua") {
                 continue;
@@ -910,7 +910,7 @@ public:
 };
 
 TEST_CASE_METHOD(ExamplesFixture, "every example script loads together with the others", "[scripts][examples]") {
-    REQUIRE(loadedCount == 9);
+    REQUIRE(loadedCount == 10);
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example getting_started", "[scripts][examples]") {
@@ -1020,6 +1020,36 @@ TEST_CASE_METHOD(ExamplesFixture, "example locks", "[scripts][examples]") {
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "released");
     REQUIRE(call(R"(call lock_release "report" "worker-1")") == "free");
     REQUIRE(call(R"(call lock_acquire "report" "worker-2" "300")") == "acquired");
+}
+
+TEST_CASE_METHOD(ExamplesFixture, "example api", "[scripts][examples]") {
+    call(R"(call session_open "tok-1" "alice" "1800")");
+    call(R"(call deposit "alice" "10000")");
+    REQUIRE(call(R"(call api_transfer "tok-1" "bob" "2500")") == "7500");
+    REQUIRE(call(R"(call balance "bob")") == "2500");
+    REQUIRE(call(R"(call api_balance "tok-1")") == "7500");
+
+    auto anonymous = db->execCmd(R"(call api_transfer "bad" "bob" "1")");
+    REQUIRE(anonymous.code == ResultType::Code::ScriptError);
+    REQUIRE(anonymous.response == "not logged in");
+
+    auto poor = db->execCmd(R"(call api_transfer "tok-1" "bob" "999999")");
+    REQUIRE(poor.code == ResultType::Code::ScriptError);
+    REQUIRE(poor.response.ends_with("insufficient funds"));
+    REQUIRE(call(R"(call lock_owner "account:alice")").empty());
+
+    call(R"(call lock_acquire "account:alice" "other" "60")");
+    REQUIRE(db->execCmd(R"(call api_transfer "tok-1" "bob" "1")").response == "another transfer from this account is in progress");
+    call(R"(call lock_release "account:alice" "other")");
+
+    call(R"(call reset_limit "api:alice")");
+    for (int i = 0; i < 10; i++) {
+        call(R"(call api_transfer "tok-1" "bob" "1")");
+    }
+    auto limited = db->execCmd(R"(call api_transfer "tok-1" "bob" "1")");
+    REQUIRE(limited.code == ResultType::Code::ScriptError);
+    REQUIRE(limited.response.starts_with("too many requests"));
+    REQUIRE(call(R"(call api_balance "tok-1")") == "7490");
 }
 
 TEST_CASE_METHOD(ExamplesFixture, "example maintenance", "[scripts][examples]") {
@@ -1140,6 +1170,40 @@ TEST_CASE_METHOD(ScriptFixture, "limits return a message saying which limit was 
     INFO(loop.response);
     REQUIRE(loop.code == ResultType::Code::ScriptLimitExceeded);
     REQUIRE(contains(loop.response, "nested more than 16 levels"));
+}
+
+TEST_CASE_METHOD(ScriptFixture, "zest.call runs a function of another script", "[scripts][call]") {
+    REQUIRE(load("math", R"lua(
+        zest.register_function("add", function(a, b) return tonumber(a) + tonumber(b) end)
+        zest.register_function("count_args", function(...) return select("#", ...) end)
+        zest.register_function("nothing", function() end)
+    )lua")
+                .code == ResultType::Code::Success);
+    REQUIRE(load("app", R"lua(
+        zest.register_function("total", function(x) return zest.call("add", x, 2.5) .. "|" .. zest.call("count_args") .. "|" .. zest.call("nothing") .. "|" .. type(zest.call("add", 1, 1)) end)
+        zest.register_function("flag", function() return zest.call("count_args", true, "x", 3) end)
+        zest.register_function("missing", function() return zest.call("nope") end)
+        zest.register_function("caught", function() local ok, err = pcall(zest.call, "nope") return tostring(ok) .. " " .. err end)
+        zest.register_function("forever", function() return zest.call("forever") end)
+    )lua")
+                .code == ResultType::Code::Success);
+
+    REQUIRE(db->execCmd(R"(call total "4")").response == "6.5|0||string");
+    REQUIRE(db->execCmd("call flag").response == "3");
+
+    auto missing = db->execCmd("call missing");
+    REQUIRE(missing.code == ResultType::Code::ScriptError);
+    REQUIRE(contains(missing.response, "code 602"));
+    REQUIRE(contains(db->execCmd("call caught").response, "false"));
+
+    auto forever = db->execCmd("call forever");
+    INFO(forever.response);
+    REQUIRE(forever.code == ResultType::Code::ScriptLimitExceeded);
+    REQUIRE(contains(forever.response, "nested more than 16 levels"));
+
+    auto loading = load("early", R"lua(zest.call("add", 1, 2))lua");
+    REQUIRE(loading.code == ResultType::Code::ScriptError);
+    REQUIRE(contains(loading.response, "cannot be called while the script loads"));
 }
 
 TEST_CASE_METHOD(ScriptFixture, "load errors return their message", "[scripts][errors]") {

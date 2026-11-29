@@ -13,6 +13,7 @@ Each file is a complete script you can load as is. Together they cover the whole
 | [`sessions.lua`](sessions.lua) | Login sessions with a sliding expiration |
 | [`locks.lua`](locks.lua) | A lock shared between workers |
 | [`maintenance.lua`](maintenance.lua) | Purge, bulk expiration, inventory, copy and rename |
+| [`api.lua`](api.lua) | API endpoints built from the other scripts with `zest.call`: session check, rate limit, a lock, then a transfer |
 
 To load one, copy it to `<DbPath>/scripts/` and run `script reload <name>` (admin role), then call its functions:
 
@@ -21,4 +22,4 @@ script reload bank
 call deposit "alice" "10000"
 ```
 
-**[Scripting guide: API, triggers, limits ->](../docs/scripting.md)**
+**[Scripting guide: API, triggers, limits ->](../../docs/scripting.md)**

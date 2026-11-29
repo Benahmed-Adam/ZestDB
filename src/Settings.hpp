@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <regex>
 #include <string>
 
@@ -22,7 +23,8 @@ namespace Zest {
     enum class Role {
         Read,
         Write,
-        Admin
+        Admin,
+        Replica // only for the replication link of a replica: no ordinary command
     };
 
     /// The result of every command, sent to the client as `{"affectedRows":..,"code":..,"response":..}`.
@@ -62,6 +64,15 @@ namespace Zest {
             PermissionDenied = 301,
             SessionRevoked = 302,
             ReadOnly = 303,
+            RateLimited = 304,
+            UserExists = 305,
+            UserNotFound = 306,
+            InvalidUserName = 307,
+            InvalidRole = 308,
+            LastAdmin = 309,
+            ReplicaNotAllowed = 310,
+            NotPrimary = 311,
+            ReplicaReadOnly = 312,
 
             UnknownConfigParam = 400,
             InvalidConfigValue = 401,
@@ -86,6 +97,33 @@ namespace Zest {
         long long affectedRows = 0; // entries read or modified
     };
 
+    /// Rate limits of a user; an absent limit means unlimited.
+    struct UserLimits {
+        std::optional<double> rateLimit;        // commands per second
+        std::optional<double> burst;            // commands allowed at once; rateLimit when absent
+        std::optional<uint64_t> bandwidthLimit; // request bytes per second
+
+        bool unlimited() const {
+            return !rateLimit && !bandwidthLimit;
+        }
+    };
+
+    /// The `replication` block of config.yaml. Read at startup only: a reload cannot change it.
+    struct ReplicationSettings {
+        bool replica = false; // `role: replica`; every instance is a primary by default
+        // Replica side: the primary's address and the user (with the `replica` role there) to log in with
+        std::string primaryHost;
+        uint16_t primaryPort = 0;
+        std::string user;
+        std::string password;
+        std::string primaryCA; // with useSSL: the CA file the primary's certificate is checked against (unchecked if empty)
+        // Primary side: the addresses allowed to replicate (a regex) and the number of events kept for a replica to catch up
+        std::string allowedReplicasStr = ".*";
+        size_t historySize = 100000;
+
+        bool operator==(const ReplicationSettings&) const = default;
+    };
+
     /// The configuration read from config.yaml (see docs/configuration.md for each field).
     /// Each shard keeps a copy in which DbPath, IndexPath and WalPath point to its own files.
     /// The initial values are the defaults of a field missing from config.yaml (loadConfig reads them from here).
@@ -106,7 +144,7 @@ namespace Zest {
         uint16_t DBPort = 7321;
         uint16_t WebPort = 1237;
 
-        std::regex NetworkValidation; // compiled from NetworkValidationStr
+        std::regex NetworkValidation;
         std::string NetworkValidationStr = ".*";
 
         unsigned int ArchiveCreationDelay = 3600;
@@ -122,6 +160,11 @@ namespace Zest {
         bool jsonOnly = false;
         bool readOnly = false;
         bool fsyncOnWrite = true;
+
+        UserLimits defaultLimits; // the top-level rateLimit, burst and bandwidthLimit, for the users that set none
+
+        ReplicationSettings replication;
+        std::regex AllowedReplicas{ ".*" };
     };
 
 } // namespace Zest

@@ -11,6 +11,9 @@
 #include <thread>
 #include <unordered_map>
 
+#include "RateLimiter.hpp"
+#include "ReplicationLog.hpp"
+#include "Replicator.hpp"
 #include "ScriptEngine.hpp"
 #include "Server.hpp"
 #include "Settings.hpp"
@@ -32,6 +35,7 @@ namespace Zest {
     struct UserEntry {
         std::string tokenHash; // sha256 of the token the client sends
         Role role;
+        UserLimits limits; // already resolved against the top-level limits
     };
 
     /// The database: parses commands, checks permissions and values, runs the triggers, writes the WAL and coordinates the shards.
@@ -48,6 +52,8 @@ namespace Zest {
         /// Reads config.yaml, opens the shards, loads the scripts, replays the WAL, starts the TCP server, then starts
         /// the flush and archive threads and prepares the HTTP stats server (main() makes it listen).
         ZestDB();
+        /// Reads `config.yaml` from `configDir` instead of the current folder.
+        explicit ZestDB(std::filesystem::path configDir);
         /// Stops the database if stop() was not called.
         ~ZestDB();
 
@@ -82,6 +88,20 @@ namespace Zest {
         ResultType restore(const std::string& zipname);
         /// The archives of ArchiveStoragePath as a sorted JSON array.
         ResultType listSaves() const;
+        /// `user add`: creates `name` with `password` and `roleName` (`write` when empty), in memory and in config.yaml.
+        ResultType addUser(const std::string& name, const std::string& password, const std::string& roleName);
+        /// `user passwd`: sets a new password and closes the user's open sessions.
+        ResultType setUserPassword(const std::string& name, const std::string& password);
+        /// `user role`: changes the role; open sessions get it from their next command.
+        ResultType setUserRole(const std::string& name, const std::string& roleName);
+        /// `user del`: removes the user and closes its open sessions.
+        ResultType deleteUser(const std::string& name);
+        /// `user ls`: the users and their roles as a JSON array, sorted by name.
+        ResultType listUsers() const;
+
+        /// `info` / `stats`: the number of keys, the size of DbPath on disk, the cache hit ratio of the reads and the most
+        /// recent archive, as a JSON object. The caller holds `writeMtx`.
+        ResultType info() const;
 
         /// `"true"` or `"false"`, from the index only.
         ResultType exists(const std::string& key);
@@ -119,6 +139,10 @@ namespace Zest {
         std::optional<Role> authenticate(const std::string& username, const std::string& token) const;
         /// The current role of `username`, nullopt if the user was removed (checked on every command, so a reload applies at once).
         std::optional<Role> roleOf(const std::string& username) const;
+        /// Like roleOf(), but nullopt as well once the user's password changed: `tokenHash` is the one the session logged in with.
+        std::optional<Role> roleOf(const std::string& username, const std::string& tokenHash) const;
+        /// The rate limiter of `username`, shared by all of its sessions; null when the user has no limit.
+        std::shared_ptr<UserLimiter> limiterOf(const std::string& username) const;
         /// False while `username` is locked out after too many failed authentications.
         bool authAllowed(const std::string& username);
         /// Counts a failed authentication (5 in a row lock the user out for 60 s), or forgets the failures after a success.
@@ -129,6 +153,41 @@ namespace Zest {
         /// Stops the servers (letting each session send the reply of the request in progress), then flushes and stops
         /// the shards. Does nothing the second time.
         void stop();
+
+        /// Starts keeping the writes for the replicas (see ReplicationLog), from the next one on. Does nothing on a
+        /// replica, or the second time.
+        void startReplicationLog();
+
+        ReplicationLog& getReplicationLog() {
+            return *this->replicationLog;
+        }
+
+        /// Random id of the current history of writes: sequence numbers only mean something within one history id.
+        /// A new one is drawn at startup and by a `restore`.
+        std::string getHistoryId() const {
+            std::lock_guard<std::mutex> lock(this->historyMtx);
+            return this->historyId;
+        }
+
+        /// `replicate <historyId> <fromSeq>` from a replica at `remoteIp`: checks it may replicate, starts the
+        /// replication log, then answers `{"mode":"stream"|"fullsync","historyId":..,"nextSeq":..}`. `stream` when the
+        /// log still holds every write from `fromSeq` of the same history, `fullsync` otherwise. `knownHistoryId` is this
+        /// primary's id as the replica got it at its last handshake (`-` for none).
+        ResultType replicationHandshake(const std::string& remoteIp, const std::string& knownHistoryId, uint64_t fromSeq, bool* streamOut = nullptr);
+        /// For a full sync: an archive of the database in `<ArchiveStoragePath>/.replication/`, and the sequence number
+        /// of the first write it does not hold, from which the replica streams. The caller deletes the file.
+        /// @return false if another archive or a restore is in progress, or the archive could not be written.
+        bool createReplicaSnapshot(std::filesystem::path& zipPath, uint64_t& seq);
+        /// On a replica: runs one write received from the primary, like the WAL replay does (no trigger, no check of
+        /// the value or of read-only mode), but logged in the local WAL.
+        ResultType applyReplicated(const std::string& command);
+        /// Replaces the database with the archive at `archivePath` (`restore` takes it from ArchiveStoragePath).
+        ResultType restoreArchive(const std::filesystem::path& archivePath);
+
+        /// The replica's link to its primary, or null on a primary.
+        const Replicator* getReplicator() const {
+            return this->replicator.get();
+        }
 
         /// The active configuration. Read-only from outside: it changes through `scfg` and `reload`.
         const Settings& getSettings() const {
@@ -144,6 +203,9 @@ namespace Zest {
         httplib::Server& httpServer() {
             return *this->srv;
         }
+
+        /// Every statistic in the Prometheus text format, served at `/metrics` by the HTTP server.
+        std::string prometheusMetrics();
 
         /// Serialises a result as `{"affectedRows":..,"code":..,"response":..}`. A response that is valid JSON (array or
         /// object) is embedded as is, anything else becomes a JSON string.
@@ -187,6 +249,7 @@ namespace Zest {
         static bool parseCommand(const std::string& raw, Command& out);
 
         // One handler per command (Commands.cpp): parse the arguments, call the method, return its result
+
         ResultType cmdGet(Command& c);
         ResultType cmdSet(Command& c);
         ResultType cmdSetex(Command& c);
@@ -204,6 +267,8 @@ namespace Zest {
         ResultType cmdCount(Command& c);
         ResultType cmdKeys(Command& c);
         ResultType cmdHelp(Command& c);
+        ResultType cmdInfo(Command& c);
+        ResultType cmdUser(Command& c);
         ResultType cmdFlush(Command& c);
         ResultType cmdReload(Command& c);
         ResultType cmdSetConfig(Command& c);
@@ -216,11 +281,18 @@ namespace Zest {
 
         /// True when triggers must run: some are loaded and the WAL is not being replayed.
         bool scripted() const;
+        /// True while the WAL is replayed or a replicated write runs: the values were checked when first written.
+        bool unchecked() const;
+        /// True when setby / delby must log each key they touch, not the command: for the triggers, or for the replicas.
+        bool logsRows() const;
         /// Runs the `before set` triggers on `value` (which they may change), then checks the new value again.
         ResultType beforeWrite(const std::string& key, std::string& value);
-        /// After a successful write: appends `walCommand` to the WAL, then runs the `after` triggers. Returns `result` on
-        /// success, otherwise the WAL or trigger error (the write itself stays done).
-        ResultType finishWrite(TriggerEvent event, const std::string& key, const std::string& value, const std::string& walCommand, ResultType result);
+        /// After a successful write: appends `walCommand` to the WAL. Called under the shard's write order lock, so the
+        /// records are numbered in the order the writes were applied. Returns `result`, or WalWriteFailed.
+        ResultType logWrite(const std::string& key, const std::string& walCommand, ResultType result);
+        /// After a successful, logged write: runs the `after` triggers, without the write order lock (they may write).
+        /// Returns `result`, or the trigger error (the write itself stays done).
+        ResultType afterWrite(TriggerEvent event, const std::string& key, const std::string& value, ResultType result);
         /// setBy with an explicit choice: `perRow` goes key by key through set(), so triggers run and each row is logged.
         ResultType setBy(ValidationRule& valid, const std::string& value, bool perRow);
         /// delBy with an explicit choice, like setBy.
@@ -263,6 +335,10 @@ namespace Zest {
         /// Commands are blocked only while the shards are flushed and the file sizes recorded; the files are then copied
         /// up to those sizes (compaction paused), and the zip is built from the copy.
         bool createArchive();
+        /// Flushes, then zips the database to `<ArchiveStoragePath>/<subfolder>/<name>` (see createArchive()). `seq`, if
+        /// not null, receives the sequence number of the first write the archive does not hold. The caller holds the
+        /// `archiving` flag.
+        bool writeArchive(const std::filesystem::path& subfolder, const std::string& name, std::filesystem::path& written, uint64_t* seq);
 
         // Declared first so they are built before, and destroyed after, everything that uses them
         Settings settings;
@@ -271,6 +347,17 @@ namespace Zest {
 
         std::unordered_map<std::string, UserEntry> users;
         mutable std::shared_mutex usersMtx;
+        std::unordered_map<std::string, std::shared_ptr<UserLimiter>> limiters; // users with a limit; guarded by usersMtx
+
+        /// Makes `limiters` match `users`, keeping the buckets of the users still limited; the caller holds usersMtx exclusively.
+        void rebuildLimiters();
+
+        /// Applies `change` to a copy of the users, writes it to config.yaml, then makes it the active list. When `revoke`
+        /// is set, the open sessions of `name` are closed afterwards. Nothing changes if `change` or the write fails.
+        ResultType changeUsers(const std::string& name, bool revoke, const std::function<ResultType(std::unordered_map<std::string, UserEntry>&)>& change);
+        /// Rewrites the `users` list of config.yaml from `updated`, keeping the other fields of each entry (its limits),
+        /// through a temporary file and a rename. @return false if the file could not be written.
+        bool writeUsers(const std::unordered_map<std::string, UserEntry>& updated);
 
         std::mutex authFailuresMtx;
         std::unordered_map<std::string, std::pair<unsigned int, std::chrono::steady_clock::time_point>> authFailures; // user -> failures, locked until
@@ -278,6 +365,13 @@ namespace Zest {
         std::atomic<bool> running{ true };
         std::atomic<bool> archiving{ false }; // an archive or a restore is in progress: only one at a time
         std::unique_ptr<ShardManager> shardManager;
+        std::unique_ptr<ReplicationLog> replicationLog;
+        std::unique_ptr<Replicator> replicator; // on a replica only
+        std::filesystem::path configDir;
+        std::string historyId;
+        mutable std::mutex historyMtx;
+        /// Draws a new historyId and closes the replication links: the data changed without numbered writes (restore).
+        void newHistory();
         std::unique_ptr<ScriptEngine> scriptEngine; // declared after shardManager, so it is destroyed first
         std::unique_ptr<Server> socket;
 

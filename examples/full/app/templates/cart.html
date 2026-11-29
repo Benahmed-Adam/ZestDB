@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %} · Cart{% endblock %}
+{% block content %}
+<h1>Your cart</h1>
+{% if rows %}
+<table>
+  <tr><th>Product</th><th>Quantity</th><th>Expires</th><th></th></tr>
+  {% for r in rows %}
+  <tr><td>{{ r.name }}</td><td>{{ r.qty }}</td><td class="muted">{{ 'never' if r.ttl < 0 else (r.ttl // 60) ~ ' min' }}</td>
+    <td><form class="inline" method="post" action="/cart/change"><input type="hidden" name="pid" value="{{ r.id }}">
+      <button class="secondary" name="delta" value="-1">−</button><button class="secondary" name="delta" value="1">+</button></form></td></tr>
+  {% endfor %}
+</table>
+<p>Total: <span class="price">{{ '%.2f'|format(total / 100) }} €</span> <span class="muted">(computed by the Lua function <code>call cart_total</code>, with the current discounts)</span></p>
+<p style="display:flex;gap:.5rem;flex-wrap:wrap">
+  <form class="inline" method="post" action="/checkout"><button>Place the order</button></form>
+  <form class="inline" method="post" action="/cart/keep"><button class="secondary">Keep my cart (persist)</button></form>
+  <form class="inline" method="post" action="/cart/clear"><button class="secondary">Empty it (delby)</button></form>
+</p>
+<p class="muted">Each line is <code>cart:{{ user.name }}:&lt;product&gt;</code>, a counter (<code>incr</code> / <code>decr</code>) that expires after an hour without changes. The order is placed by <code>call checkout</code>: the Lua script takes the stock of every line or of none, then writes the order.</p>
+{% else %}
+<p>The cart is empty. <a href="/">Back to the shop</a></p>
+{% endif %}
+{% endblock %}

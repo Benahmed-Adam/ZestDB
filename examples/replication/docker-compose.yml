@@ -1,0 +1,41 @@
+# One primary and two replicas. From this folder: docker compose up --build
+x-zestdb: &zestdb
+  build: ../..
+  image: benahmedadam/zestdb
+  stdin_open: true # docker attach <container> opens the REPL
+  tty: true
+
+services:
+  primary:
+    <<: *zestdb
+    ports: ["7321:7321", "1237:1237"]
+    volumes:
+      - ./primary.yaml:/data/config.yaml:ro
+      - primary-db:/data/db
+      - primary-archive:/data/archive
+
+  replica1:
+    <<: *zestdb
+    depends_on: [primary]
+    ports: ["7322:7321", "1238:1237"]
+    volumes:
+      - ./replica.yaml:/data/config.yaml:ro
+      - replica1-db:/data/db
+      - replica1-archive:/data/archive
+
+  replica2:
+    <<: *zestdb
+    depends_on: [primary]
+    ports: ["7323:7321", "1239:1237"]
+    volumes:
+      - ./replica.yaml:/data/config.yaml:ro
+      - replica2-db:/data/db
+      - replica2-archive:/data/archive
+
+volumes:
+  primary-db:
+  primary-archive:
+  replica1-db:
+  replica1-archive:
+  replica2-db:
+  replica2-archive:

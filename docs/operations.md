@@ -22,7 +22,7 @@ A client that loses its connection without a reply cannot know whether its last 
 
 ## Docker
 
-An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](../docker/README.md): update it with the image.
+An image is published on Docker Hub as `benahmedadam/zestdb`: `latest` and `sha-<commit>` for each merge into `main`, `dev` and `dev-sha-<commit>` for each merge into `dev`. To build it locally: `docker build -t zestdb .` The Docker Hub page is [`docker/README.md`](../docker/README.md): update it with the image. Docker Compose examples (an app, monitoring, replication, and a full stack with all three) are in [`examples/`](../examples/).
 ```bash
 docker run -it -p 7321:7321 -p 1237:1237 \
   -v zestdb-data:/data/db -v zestdb-archive:/data/archive \
@@ -48,6 +48,23 @@ docker run -it -p 7321:7321 -p 1237:1237 \
   - The archive's WAL is not replayed (archives are taken right after a flush, so it is empty).
   - Only the data is restored: the scripts currently loaded are kept.
 
+## Replication
+
+To add a replica (see [configuration](configuration.md#replication)):
+1. On the primary, add a user with the `replica` role, then `reload` (or `user add`). Widening `allowedReplicas` needs a restart.
+2. On the new instance, set the `replication` block with `role: replica`, then start it. Its first link is a full sync: the primary archives its database and sends it, so allow for the time and disk space of a `save`.
+
+Then:
+- `info` shows the state of each side, and `/metrics` shows `zestdb_replication_next_seq`, `zestdb_replicas` and `zestdb_replication_connected`. A replica's lag is its primary's `zestdb_replication_next_seq` minus its own.
+- A replica that loses its primary keeps serving reads and retries every 1 to 30 seconds. It resumes the stream if the primary still holds the writes it missed. Otherwise, or if the primary restarted, it gets a full sync.
+- A `restore` on the primary closes every replication link: each replica then gets a full sync.
+- There is no automatic failover. To promote a replica, stop the primary, set `role: primary` on the replica (or remove its `replication` block), restart it, and point the other replicas and the clients to it. The other replicas then get a full sync.
+- Writes acknowledged by the primary but not yet sent are lost if the primary is lost: replication is asynchronous.
+
+## Database summary
+
+`info` (or `stats`, read role) returns the number of keys, the size of the database on disk, the cache hit ratio and the most recent archive as JSON (see [commands](commands.md)).
+
 ## HTTP monitoring
 
 - A separate HTTP server (`WebPort`, default `1237`) exposes live per-shard performance statistics under `/`, as JSON: `{"stats": {"shard0": {...}, "shard1": {...}, ...}}`. It uses TLS when `useSSL` is set and the `NetworkValidation` allow-list.
@@ -55,6 +72,48 @@ docker run -it -p 7321:7321 -p 1237:1237 \
   - `exists`, `count` and `keys` only read the in-memory index, so they never record a cache miss.
   - `count` and `keys` are counted once per shard, `exists` on the key's shard only.
 - The counters are per-shard, lock-free atomics, and can be used to observe hot spots or cache efficiency.
+
+## Prometheus metrics
+
+The same HTTP server serves every statistic at `/metrics`, in the Prometheus text format (same TLS and allow-list as `/`). Grafana reads them through Prometheus, added as a data source.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `zestdb_requests_total` | counter | `shard`, `op` | Requests handled (`nbRequests` of `/`). |
+| `zestdb_cache_misses_total` | counter | `shard`, `op` | Requests whose value was read from disk (`nbCacheMisses`). |
+| `zestdb_request_duration_seconds` | histogram | `shard`, `op`, `le` | Request latency, with buckets from 0.1 ms to 1 s. |
+| `zestdb_request_latency_avg_seconds` | gauge | `shard`, `op` | Mean latency since startup (`avgLatencyMs`, in seconds). |
+| `zestdb_cache_miss_ratio` | gauge | `shard`, `op` | Share of cache misses since startup (`avgCacheMissPercent`, from 0 to 1). |
+| `zestdb_keys` | gauge | `shard` | Keys stored; expired keys count until the next compaction. |
+| `zestdb_live_bytes` | gauge | `shard` | Bytes of segment data the live keys point to. |
+| `zestdb_stored_bytes` | gauge | `shard` | Bytes written to the segments, live or dead. |
+| `zestdb_cache_entries` | gauge | `shard` | Keys in the LRU cache. |
+| `zestdb_cache_capacity` | gauge | `shard` | Capacity of the LRU cache (`CacheSize`). |
+| `zestdb_compactions_total` | counter | `shard` | Compactions run since startup. |
+| `zestdb_rate_limited_total` | counter | `user` | Commands refused by the user's rate or bandwidth limit (users with a limit only). |
+| `zestdb_connections` | gauge | | Open TCP client connections. |
+| `zestdb_replication_next_seq` | gauge | | On a primary, the sequence number of its next write. On a replica, the next one it expects. A replica's lag is its primary's value minus its own. |
+| `zestdb_replicas` | gauge | | Primary only: the replicas streaming from it. |
+| `zestdb_replication_connected` | gauge | | Replica only: `1` while its link to the primary is up. |
+
+`op` is one of `get`, `set`, `del`, `getby`, `setby`, `delby`, `exists`, `count`, `keys`. The `total` of `/` has no series of its own: sum over the labels instead. The counters restart from zero with the server, which `rate()` handles.
+
+Scrape configuration:
+```yaml
+scrape_configs:
+  - job_name: zestdb
+    static_configs:
+      - targets: ["zestdb-host:1237"]
+    # scheme: https   # with useSSL
+```
+
+Some queries:
+```promql
+sum by (op) (rate(zestdb_requests_total[1m]))                                            # operations per second
+histogram_quantile(0.99, sum by (le, op) (rate(zestdb_request_duration_seconds_bucket[5m])))  # p99 latency
+sum(rate(zestdb_cache_misses_total[5m])) / sum(rate(zestdb_requests_total[5m]))          # cache miss ratio
+1 - sum(zestdb_live_bytes) / sum(zestdb_stored_bytes)                                    # share of dead data
+```
 
 ## Logging
 

@@ -87,7 +87,7 @@ Scripts live in `/data/db/scripts/<name>.lua` and are loaded at startup. Two way
   ```
   The folder is read-only, so `script load` and `script del` then fail with code `502`.
 
-See [the scripting guide](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/Benahmed-Adam/ZestDB/tree/main/scripts_examples).
+See [the scripting guide](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/Benahmed-Adam/ZestDB/tree/main/examples/lua-scripts).
 
 ## Archives
 
