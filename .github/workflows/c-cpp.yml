@@ -1,14 +1,14 @@
 name: CI
 
+# Pull requests only: the rulesets of main and dev require these checks to pass before a merge, so the merge commit
+# holds code already tested, and docker.yml publishes it without running them again
 on:
-  push:
-    branches: [ "main", "dev" ]
   pull_request:
     branches: [ "main", "dev" ]
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -136,7 +136,6 @@ jobs:
         path: coverage/
 
   docker:
-    if: github.event_name == 'pull_request'
     needs: [ build, build-windows ]
     runs-on: ubuntu-latest
 

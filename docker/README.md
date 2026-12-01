@@ -119,6 +119,6 @@ The replica gets a full sync on its first link, then streams the primary's write
 - `dev`: the development version (branch `dev`), for testing what comes next.
 - `dev-sha-<commit>`: a given commit of `dev`.
 
-Each tag is published once the tests pass on Linux and Windows.
+Each tag is published when a pull request is merged, once its tests passed on Linux and Windows.
 
 Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
