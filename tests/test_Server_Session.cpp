@@ -1,13 +1,18 @@
 #include <asio.hpp>
 #include <atomic>
 #include <catch2/catch_all.hpp>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
+#include <libzippp/libzippp.h>
+#include <optional>
 #include <thread>
 #include <vector>
 
 #include "ZestDB.hpp"
+#include "lib/json.hpp"
 
 using namespace Zest;
 namespace fs = std::filesystem;
@@ -47,6 +52,17 @@ public:
         cfg << "  - user: root\n";
         cfg << "    role: admin\n";
         cfg << "    password: r\n";
+        cfg << "  - user: limited\n";
+        cfg << "    password: l\n";
+        cfg << "    rateLimit: 5\n";
+        cfg << "  - user: narrow\n";
+        cfg << "    password: n\n";
+        cfg << "    bandwidthLimit: 1KB\n";
+        cfg << "  - user: repl\n";
+        cfg << "    role: replica\n";
+        cfg << "    password: p\n";
+        cfg << "replication:\n";
+        cfg << "  historySize: 5000\n";
     }
 
     SessionFixture() {
@@ -58,7 +74,7 @@ public:
         fs::current_path(testDir);
         db = std::make_unique<ZestDB>();
         for (int i = 0; i < 4; i++) {
-            ioThreads.emplace_back([this] { db->ioCtx.run(); });
+            ioThreads.emplace_back([this] { db->ioContext().run(); });
         }
     }
 
@@ -96,6 +112,39 @@ public:
         asio::streambuf buf;
         asio::read_until(sock, buf, '\n', ec);
         return std::string(asio::buffers_begin(buf.data()), asio::buffers_end(buf.data()));
+    }
+
+    /// Sends `cmds` as one batch and reads the reply until it holds one response per command.
+    std::string sendBatch(const std::vector<std::string>& cmds) {
+        std::string payload;
+        for (const auto& cmd : cmds) {
+            payload += be32(static_cast<uint32_t>(cmd.size())) + cmd;
+        }
+        asio::write(sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+        std::string reply;
+        while (countOf(reply, "\"code\":") < cmds.size() || !reply.ends_with('\n')) {
+            char buf[65536];
+            reply.append(buf, sock.read_some(asio::buffer(buf)));
+        }
+        return reply;
+    }
+
+    static size_t countOf(const std::string& text, const std::string& what) {
+        size_t n = 0;
+        for (size_t pos = text.find(what); pos != std::string::npos; pos = text.find(what, pos + what.size())) {
+            n++;
+        }
+        return n;
+    }
+
+    /// True if the server closes the connection within `timeout`, without anything being sent to it.
+    bool closedWithin(std::chrono::milliseconds timeout) {
+        bool closed = false;
+        char byte;
+        sock.async_read_some(asio::buffer(&byte, 1), [&closed](std::error_code ec, std::size_t) { closed = ec == asio::error::eof || ec == asio::error::connection_reset; });
+        ctx.restart();
+        ctx.run_for(timeout);
+        return closed;
     }
 
     std::string send(const std::string& cmd) {
@@ -168,13 +217,13 @@ TEST_CASE_METHOD(SessionFixture, "Session enforces the user's role", "[session]"
     REQUIRE(admin.send("gcfg").find(codeOf(ResultType::Code::Success)) != std::string::npos);
 }
 
-TEST_CASE_METHOD(SessionFixture, "Session is revoked when a reload removes its user", "[session]") {
+TEST_CASE_METHOD(SessionFixture, "A reload that removes a user closes its idle connections at once", "[session]") {
     Client c;
     REQUIRE(c.send("Authorization: alice." + sha256("alicesecret")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(c.send(R"(s k "v")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     writeConfig(false);
     REQUIRE(db->execCmd("r").code == ResultType::Code::Success);
-    REQUIRE(c.send("g k").find(codeOf(ResultType::Code::SessionRevoked)) != std::string::npos);
+    REQUIRE(c.closedWithin(std::chrono::milliseconds(1000)));
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session serves several clients in parallel", "[session]") {
@@ -247,4 +296,462 @@ TEST_CASE_METHOD(SessionFixture, "Session passes its user and role to the script
     Client admin;
     REQUIRE(login(admin, "root", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
     REQUIRE(admin.send("call who").find("\"response\":\"root:admin\"") != std::string::npos);
+}
+
+static size_t countOf(const std::string& text, const std::string& part) {
+    size_t n = 0;
+    for (size_t pos = text.find(part); pos != std::string::npos; pos = text.find(part, pos + part.size())) {
+        n++;
+    }
+    return n;
+}
+
+TEST_CASE_METHOD(SessionFixture, "Stopping the server answers the request in progress before closing", "[session][shutdown]") {
+    REQUIRE(db->loadScript("slow", "zest.register_function('slow', function(key) for i = 1, 4000000 do end zest.incr(key) return 'done' end)").code == ResultType::Code::Success);
+
+    Client c;
+    REQUIRE(login(c, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    constexpr int calls = 40;
+    std::string payload;
+    for (int i = 0; i < calls; i++) {
+        const std::string cmd = R"(call slow "counter")";
+        payload += be32(static_cast<uint32_t>(cmd.size())) + cmd;
+    }
+    // The replies of a batch are separated by "\r\n\r\n": read up to the final "}\n", not the first "\n"
+    auto reply = std::async(std::launch::async, [&c, &payload] {
+        asio::error_code ec;
+        asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload), ec);
+        asio::streambuf buf;
+        asio::read_until(c.sock, buf, "}\n", ec);
+        return std::string(asio::buffers_begin(buf.data()), asio::buffers_end(buf.data()));
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    db->stop();
+
+    const std::string answers = reply.get();
+    INFO(answers.substr(0, 300));
+    REQUIRE(countOf(answers, codeOf(ResultType::Code::Success)) == calls);
+    REQUIRE(c.send("g counter").empty());
+}
+
+TEST_CASE_METHOD(SessionFixture, "Stopping the server closes idle sessions without waiting", "[session][shutdown]") {
+    Client idle;
+    REQUIRE(login(idle, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    Client unauthenticated;
+
+    const auto start = std::chrono::steady_clock::now();
+    db->stop();
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+
+    REQUIRE(idle.send("g k").empty());
+    REQUIRE(unauthenticated.send("Authorization: bob." + sha256("bobbob")).empty());
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session runs the first commands of a batch that exceeds the rate limit and refuses the rest", "[session][ratelimit]") {
+    Client c;
+    REQUIRE(c.send("Authorization: limited." + sha256("limitedl")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::vector<std::string> cmds;
+    for (int i = 0; i < 8; i++) {
+        cmds.push_back(std::format(R"(s k{} "v")", i));
+    }
+    const std::string reply = c.sendBatch(cmds);
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::Success)) == 5);
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::RateLimited)) == 3);
+    REQUIRE(reply.find(codeOf(ResultType::Code::RateLimited)) > reply.rfind(codeOf(ResultType::Code::Success)));
+    REQUIRE(db->execCmd("exists k4").response == "true");
+    REQUIRE(db->execCmd("exists k5").response == "false");
+
+    REQUIRE(c.send("g k0").find(codeOf(ResultType::Code::RateLimited)) != std::string::npos);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(c.send("g k0").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(db->limiterOf("limited")->refusedCommands() == 4);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session shares a user's rate limit between its connections", "[session][ratelimit]") {
+    Client a;
+    Client b;
+    for (Client* c : { &a, &b }) {
+        REQUIRE(c->send("Authorization: limited." + sha256("limitedl")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    }
+    const std::string first = a.sendBatch({ "g x", "g x", "g x" });
+    const std::string second = b.sendBatch({ "g x", "g x", "g x" });
+    REQUIRE(Client::countOf(first + second, codeOf(ResultType::Code::RateLimited)) == 1);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session drops the requests that exceed the bandwidth limit", "[session][ratelimit]") {
+    Client c;
+    REQUIRE(c.send("Authorization: narrow." + sha256("narrown")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    // Larger than the 1 KB/s limit, but the bucket is full: it passes and leaves a debt
+    REQUIRE(c.send(std::format(R"(s big "{}")", std::string(3000, 'x'))).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    // While the debt lasts, every command of a request is refused, here over several 64 KB chunks
+    std::vector<std::string> cmds;
+    for (int i = 0; i < 200; i++) {
+        cmds.push_back(std::format(R"(s n{} "{}")", i, std::string(1000, 'y')));
+    }
+    const std::string reply = c.sendBatch(cmds);
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::RateLimited)) == 200);
+    REQUIRE(db->execCmd("exists n0").response == "false");
+
+    // The session is still in step with the protocol after the dropped request
+    REQUIRE(c.send("g big").find(codeOf(ResultType::Code::RateLimited)) != std::string::npos);
+    REQUIRE(db->limiterOf("narrow")->refusedCommands() == 201);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session answers MalformedBatch for a dropped request whose lengths do not add up", "[session][ratelimit]") {
+    Client c;
+    REQUIRE(c.send("Authorization: narrow." + sha256("narrown")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send(std::format(R"(s big "{}")", std::string(3000, 'x'))).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string payload = be32(3) + "g a" + be32(50) + "short";
+    const std::string reply = c.sendRaw(be32(static_cast<uint32_t>(payload.size())) + payload);
+    REQUIRE(reply.find(codeOf(ResultType::Code::RateLimited)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session does not limit a user without limits", "[session][ratelimit]") {
+    REQUIRE(db->limiterOf("bob") == nullptr);
+    Client c;
+    REQUIRE(c.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    const std::string reply = c.sendBatch(std::vector<std::string>(500, "g x"));
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::RateLimited)) == 0);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Deleting a user closes its idle connections at once", "[session][users]") {
+    Client c;
+    REQUIRE(c.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(db->execCmd("user del bob", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(c.closedWithin(std::chrono::milliseconds(1000)));
+
+    Client again;
+    REQUIRE(again.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "Changing a password closes the user's connections and only the new one is accepted", "[session][users]") {
+    Client c;
+    REQUIRE(c.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(db->execCmd(R"(user passwd bob "n3w")", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(c.closedWithin(std::chrono::milliseconds(1000)));
+
+    Client oldPassword;
+    REQUIRE(oldPassword.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::AuthFailed)) != std::string::npos);
+    Client newPassword;
+    REQUIRE(newPassword.send("Authorization: bob." + sha256("bobn3w")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A revoked session finishes its current command but not the rest of the batch", "[session][users]") {
+    Client c;
+    REQUIRE(c.send("Authorization: root." + sha256("rootr")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    std::string payload;
+    for (const std::string cmd : { R"(s before "1")", R"(user passwd root "other")", R"(s after "1")", "g before" }) {
+        payload += be32(static_cast<uint32_t>(cmd.size())) + cmd;
+    }
+    asio::write(c.sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+    // The server answers the commands it ran, then closes the connection
+    std::string reply;
+    asio::error_code ec;
+    while (!ec) {
+        char buf[4096];
+        reply.append(buf, c.sock.read_some(asio::buffer(buf), ec));
+    }
+    REQUIRE(ec == asio::error::eof);
+    REQUIRE(Client::countOf(reply, "\"code\":") == 3);
+    REQUIRE(Client::countOf(reply, codeOf(ResultType::Code::Success)) == 2);
+    REQUIRE(reply.find(codeOf(ResultType::Code::SessionRevoked)) != std::string::npos);
+    REQUIRE(db->execCmd("exists after").response == "false");
+}
+
+TEST_CASE_METHOD(SessionFixture, "A new role applies to an open session from its next command", "[session][users]") {
+    Client c;
+    REQUIRE(c.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send(R"(s k "v")").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(db->execCmd("user role bob read", Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(c.send(R"(s k "w")").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(c.send("g k").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A user added at runtime can log in", "[session][users]") {
+    REQUIRE(db->execCmd(R"(user add carol "c4rol" read)", Role::Admin).code == ResultType::Code::Success);
+    Client c;
+    REQUIRE(c.send("Authorization: carol." + sha256("carolc4rol")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(c.send(R"(s k "v")").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+}
+
+/// The JSON object a successful `replicate` answers with.
+static nlohmann::json replicateReply(const std::string& reply) {
+    auto outer = nlohmann::json::parse(reply);
+    REQUIRE(outer["code"] == 0);
+    return outer["response"];
+}
+
+TEST_CASE_METHOD(SessionFixture, "A replica gets a full sync, then a stream once it knows the history", "[session][replication]") {
+    std::string historyId;
+    uint64_t nextSeq = 0;
+    {
+        Client c;
+        REQUIRE(c.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+        auto first = replicateReply(c.send("replicate - 0"));
+        REQUIRE(first["mode"] == "fullsync");
+        historyId = first["historyId"];
+        nextSeq = first["nextSeq"];
+        REQUIRE(historyId == db->getHistoryId());
+    }
+    REQUIRE(db->getReplicationLog().active());
+    REQUIRE(db->execCmd(R"(s k "v")").code == ResultType::Code::Success);
+
+    Client again;
+    REQUIRE(again.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    auto resumed = replicateReply(again.send(std::format("replicate {} {}", historyId, nextSeq)));
+    REQUIRE(resumed["mode"] == "stream");
+    REQUIRE(resumed["nextSeq"] == nextSeq + 1);
+
+    // Another history, or a position the log does not hold: full sync
+    Client other;
+    REQUIRE(other.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(replicateReply(other.send(std::format("replicate {} {}", historyId, nextSeq + 100)))["mode"] == "fullsync");
+}
+
+TEST_CASE_METHOD(SessionFixture, "Only the replica role may replicate, and it may do nothing else", "[session][replication]") {
+    Client bob;
+    REQUIRE(bob.send("Authorization: bob." + sha256("bobbob")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(bob.send("replicate - 0").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+
+    Client repl;
+    REQUIRE(repl.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(repl.send("g k").find(codeOf(ResultType::Code::PermissionDenied)) != std::string::npos);
+    REQUIRE(repl.send("replicate abc").find(codeOf(ResultType::Code::InvalidValueFormat)) != std::string::npos);
+    REQUIRE(repl.send("replicate - 1 2").find(codeOf(ResultType::Code::InvalidValueFormat)) != std::string::npos);
+    REQUIRE_FALSE(db->getReplicationLog().active());
+}
+
+TEST_CASE_METHOD(SessionFixture, "A replication link is not closed by the idle timeout", "[session][replication]") {
+    Client repl;
+    REQUIRE(repl.send("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    replicateReply(repl.send("replicate - 0"));
+    REQUIRE_FALSE(repl.closedWithin(std::chrono::milliseconds(3000))); // IdleTimeout is 2 s
+}
+
+/// A replica's end of the link: requests, then the frames of events the primary pushes.
+class ReplicaClient {
+public:
+    asio::io_context ctx;
+    asio::ip::tcp::socket sock{ ctx };
+    std::string pending; // bytes received and not consumed yet
+
+    ReplicaClient() {
+        sock.connect({ asio::ip::make_address("127.0.0.1"), TEST_DB_PORT });
+    }
+
+    /// Sends one command and returns its reply line.
+    std::string request(const std::string& cmd) {
+        std::string payload = be32(static_cast<uint32_t>(cmd.size())) + cmd;
+        asio::write(sock, asio::buffer(be32(static_cast<uint32_t>(payload.size())) + payload));
+        while (pending.find('\n') == std::string::npos) {
+            REQUIRE(fill(pending.size() + 1, std::chrono::seconds(5)));
+        }
+        std::string line = pending.substr(0, pending.find('\n') + 1);
+        pending.erase(0, line.size());
+        return line;
+    }
+
+    /// The events of the next frame (empty for a heartbeat), or nullopt if none came within `timeout` or the link closed.
+    std::optional<std::vector<std::pair<uint64_t, std::string>>> nextFrame(std::chrono::milliseconds timeout) {
+        if (!fill(4, timeout)) {
+            return std::nullopt;
+        }
+        const uint32_t size = readBe32(0);
+        if (!fill(4 + size, timeout)) {
+            return std::nullopt;
+        }
+        std::vector<std::pair<uint64_t, std::string>> events;
+        for (size_t pos = 4; pos < 4 + size;) {
+            const uint32_t itemSize = readBe32(pos);
+            const std::string item = pending.substr(pos + 4, itemSize);
+            const size_t space = item.find(' ');
+            events.emplace_back(std::stoull(item.substr(0, space)), item.substr(space + 1));
+            pos += 4 + itemSize;
+        }
+        pending.erase(0, 4 + size);
+        return events;
+    }
+
+    /// The next `n` raw bytes (the snapshot of a full sync).
+    std::string raw(size_t n) {
+        REQUIRE(fill(n, std::chrono::seconds(10)));
+        std::string bytes = pending.substr(0, n);
+        pending.erase(0, n);
+        return bytes;
+    }
+
+    /// The next `count` events, skipping the heartbeats.
+    std::vector<std::pair<uint64_t, std::string>> events(size_t count) {
+        std::vector<std::pair<uint64_t, std::string>> all;
+        while (all.size() < count) {
+            auto frame = nextFrame(std::chrono::seconds(5));
+            REQUIRE(frame.has_value());
+            all.insert(all.end(), frame->begin(), frame->end());
+        }
+        return all;
+    }
+
+private:
+    uint32_t readBe32(size_t pos) const {
+        uint32_t v;
+        std::memcpy(&v, pending.data() + pos, 4);
+        return ntohl(v);
+    }
+
+    /// Reads until `pending` holds `n` bytes. @return false on timeout or when the link closes.
+    bool fill(size_t n, std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (pending.size() < n) {
+            char buf[65536];
+            bool done = false;
+            std::error_code error;
+            size_t got = 0;
+            sock.async_read_some(asio::buffer(buf), [&](std::error_code ec, std::size_t length) {
+                done = true;
+                error = ec;
+                got = length;
+            });
+            ctx.restart();
+            ctx.run_until(deadline);
+            if (!done) {
+                sock.cancel();
+                ctx.restart();
+                ctx.run();
+                return false;
+            }
+            if (error) {
+                return false;
+            }
+            pending.append(buf, got);
+        }
+        return true;
+    }
+};
+
+/// A replica link streaming from the next write of the primary.
+static void startStreaming(ZestDB& db, ReplicaClient& r, uint64_t fromSeq) {
+    REQUIRE(r.request("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    auto reply = nlohmann::json::parse(r.request(std::format("replicate {} {}", db.getHistoryId(), fromSeq)));
+    REQUIRE(reply["response"]["mode"] == "stream");
+}
+
+TEST_CASE_METHOD(SessionFixture, "The primary streams its writes to a replica, in order", "[session][replication]") {
+    db->startReplicationLog();
+    const uint64_t from = db->getReplicationLog().nextSeq();
+    ReplicaClient r;
+    startStreaming(*db, r, from);
+
+    REQUIRE(db->execCmd(R"(s a "1")").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("incr n 2").code == ResultType::Code::Success);
+    REQUIRE(db->execCmd("d a").code == ResultType::Code::Success);
+
+    auto events = r.events(3);
+    REQUIRE(events.size() == 3);
+    REQUIRE(events[0] == std::pair<uint64_t, std::string>{ from, R"(s a "1")" });
+    REQUIRE(events[1] == std::pair<uint64_t, std::string>{ from + 1, R"(s n "2")" });
+    REQUIRE(events[2] == std::pair<uint64_t, std::string>{ from + 2, "d a" });
+}
+
+TEST_CASE_METHOD(SessionFixture, "A replica that reconnects gets the writes it missed, over several frames", "[session][replication]") {
+    db->startReplicationLog();
+    const uint64_t from = db->getReplicationLog().nextSeq();
+    for (int i = 0; i < 3000; i++) {
+        REQUIRE(db->execCmd(std::format(R"(s k{} "v")", i), Role::Write, false).code == ResultType::Code::Success);
+    }
+    // Synced here, or the group commit of the next request would, within the client's timeout: slow on Windows runners
+    REQUIRE(db->syncWAL());
+    ReplicaClient r;
+    startStreaming(*db, r, from);
+    auto events = r.events(3000);
+    REQUIRE(events.size() == 3000);
+    for (size_t i = 0; i < events.size(); i++) {
+        REQUIRE(events[i].first == from + i);
+    }
+    REQUIRE(events.back().second == R"(s k2999 "v")");
+}
+
+TEST_CASE_METHOD(SessionFixture, "An idle replication link gets heartbeats", "[session][replication]") {
+    db->startReplicationLog();
+    ReplicaClient r;
+    startStreaming(*db, r, db->getReplicationLog().nextSeq());
+    auto frame = r.nextFrame(std::chrono::milliseconds(2500));
+    REQUIRE(frame.has_value());
+    REQUIRE(frame->empty());
+
+    // The replica sends nothing on its link: a request, even a second `replicate`, closes it
+    const std::string cmd = "replicate - 0";
+    asio::write(r.sock, asio::buffer(be32(static_cast<uint32_t>(cmd.size() + 4)) + be32(static_cast<uint32_t>(cmd.size())) + cmd));
+    bool closed = false;
+    for (int frames = 0; frames < 20 && !closed; frames++) {
+        closed = !r.nextFrame(std::chrono::seconds(3)).has_value();
+    }
+    REQUIRE(closed);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A replica that falls more than historySize writes behind is disconnected", "[session][replication]") {
+    db->startReplicationLog();
+    ReplicaClient r;
+    startStreaming(*db, r, db->getReplicationLog().nextSeq());
+    // The replica reads nothing meanwhile: its socket fills up, and the log (5000 events) moves past its cursor
+    const std::string value(9000, 'x');
+    for (int i = 0; i < 7000; i++) {
+        REQUIRE(db->execCmd(std::format(R"(s big{} "{}")", i, value), Role::Write, false).code == ResultType::Code::Success);
+    }
+    bool closed = false;
+    for (int frames = 0; frames < 10000 && !closed; frames++) {
+        closed = !r.nextFrame(std::chrono::seconds(5)).has_value();
+    }
+    REQUIRE(closed);
+}
+
+TEST_CASE_METHOD(SessionFixture, "A new replica gets a snapshot, then the writes made after it", "[session][replication]") {
+    REQUIRE(db->execCmd(R"(s before "1")").code == ResultType::Code::Success);
+    ReplicaClient r;
+    REQUIRE(r.request("Authorization: repl." + sha256("replp")).find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    REQUIRE(nlohmann::json::parse(r.request("replicate - 0"))["response"]["mode"] == "fullsync");
+
+    auto header = r.nextFrame(std::chrono::seconds(10));
+    REQUIRE(header.has_value());
+    REQUIRE(header->size() == 1);
+    const auto [seq, item] = header->front();
+    REQUIRE(item.starts_with("snapshot "));
+    const std::string zip = r.raw(std::stoull(item.substr(9)));
+
+    const fs::path zipPath = testDir / "received.zip";
+    std::ofstream(zipPath, std::ios::binary) << zip;
+    libzippp::ZipArchive archive(zipPath.string());
+    REQUIRE(archive.open(libzippp::ZipArchive::ReadOnly));
+    size_t shardFiles = 0;
+    for (const auto& entry : archive.getEntries()) {
+        shardFiles += entry.getName().starts_with("shards/");
+    }
+    archive.close();
+    REQUIRE(shardFiles > 0);
+
+    // Then the stream, from the first write the snapshot does not hold
+    REQUIRE(db->execCmd(R"(s after "2")").code == ResultType::Code::Success);
+    auto events = r.events(1);
+    REQUIRE(events.front() == std::pair<uint64_t, std::string>{ seq, R"(s after "2")" });
+    REQUIRE(fs::is_empty(testDir / "archive" / ".replication"));
+}
+
+TEST_CASE_METHOD(SessionFixture, "A restore on the primary starts a new history and closes the replication links", "[session][replication]") {
+    db->startReplicationLog();
+    ReplicaClient r;
+    startStreaming(*db, r, db->getReplicationLog().nextSeq());
+    const std::string before = db->getHistoryId();
+
+    REQUIRE(db->execCmd("save", Role::Admin).code == ResultType::Code::Success);
+    const std::string zipname = nlohmann::json::parse(db->execCmd("lsaves", Role::Admin).response).at(0);
+    REQUIRE(db->execCmd("restore " + zipname, Role::Admin).code == ResultType::Code::Success);
+    REQUIRE(db->getHistoryId() != before);
+
+    bool closed = false;
+    for (int frames = 0; frames < 20 && !closed; frames++) {
+        closed = !r.nextFrame(std::chrono::seconds(3)).has_value();
+    }
+    REQUIRE(closed);
 }

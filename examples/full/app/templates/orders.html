@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %} · Orders{% endblock %}
+{% block content %}
+<h1>Your orders <span class="muted">({{ count }}, from <code>count sw order:{{ user.name }}:</code>)</span></h1>
+{% for o in rows %}
+<div class="card" style="margin-bottom:.75rem">
+  <b>Order {{ o.n }}</b> · <span class="price">{{ '%.2f'|format(o.total / 100) }} €</span> ·
+  <span class="{{ 'ok' if o.status == 'shipped' else '' }}">{{ o.status }}</span>
+  <ul class="muted" style="margin:.4rem 0 0">{% for l in o.lines %}<li>{{ l.qty }} × {{ l.product }} at {{ '%.2f'|format(l.unit / 100) }} €</li>{% endfor %}</ul>
+</div>
+{% else %}<p>No order yet.</p>{% endfor %}
+{% endblock %}

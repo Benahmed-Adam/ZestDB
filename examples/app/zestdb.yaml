@@ -1,0 +1,8 @@
+DbPath: /data/db
+ArchiveStoragePath: /data/archive
+NetworkValidation: '.*' # The app reaches ZestDB over the Compose network
+
+users:
+  - user: app # app/app-secret: the account of the web app
+    role: write
+    tokenHash: ced06342a2596bc0c138093345864cd63d032860d498088887b550a624f41673

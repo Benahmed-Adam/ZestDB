@@ -1,0 +1,18 @@
+DbPath: /data/db
+ArchiveStoragePath: /data/archive
+NetworkValidation: '.*'
+AutoArchiveSaving: false
+
+users:
+  - user: reader # reader/reader-secret: the web app reads the catalog from the replicas
+    role: read
+    tokenHash: 5f67fcda424aa122b1124085d3ee853e56d6888e7531f2b786f264f4177e8b42
+  - user: admin # admin/admin-secret: the admin panel's console and status
+    role: admin
+    tokenHash: bffdf985a518fabf7922ee760375cb7dd848dbfedda895a03724882a50c8ebad
+
+replication:
+  role: replica
+  primary: primary:7321
+  user: repl
+  password: repl-secret

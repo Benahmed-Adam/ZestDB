@@ -22,7 +22,7 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `cas <key> "<expected>" "<new>"` | Atomically replace the value only if it equals `<expected>`, e.g. `cas balance "100" "80"`; otherwise returns code `208`. The TTL is kept. |
 | `incr <key> [n]` / `decr <key> [n]` | Atomically add or subtract `n` (default 1) to an integer value and return the result; a missing key counts as 0, the TTL is kept. |
 | `getby <mode> <pattern> [lim <n>]` / `gb ...` | Get all entries whose key matches the rule. |
-| `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys. |
+| `setby <mode> <pattern> "<value>" [lim <n>]` / `sb ...` | Update the value of all matching keys; each key keeps its TTL. With `lim`, the `n` smallest matching keys. |
 | `delby <mode> <pattern> [lim <n>]` / `db ...` | Delete all matching keys. |
 | `script load <name> "<lua code>"` | Save a Lua script and register its functions and triggers (see [scripting](scripting.md)). |
 | `script reload [<name>]` | Reload `<DbPath>/scripts/<name>.lua` after editing it on disk, or every script of the folder without a name. |
@@ -35,9 +35,15 @@ Every command returns one JSON object with `code`, `response` and `affectedRows`
 | `save` | Manually create a zip archive of the database. |
 | `restore <archive.zip>` | Replace the database with an archive from `ArchiveStoragePath` (e.g. `restore zestdb_archive_2026-11-15_10-00-00.123456789.zip`). Everything written since that archive is lost. |
 | `lsaves` | List the archives of `ArchiveStoragePath` as a JSON array, oldest first (e.g. `["zestdb_archive_2026-11-15_10-00-00.123456789.zip"]`); `affectedRows` is their number. |
+| `info` / `stats` | Database summary as JSON, e.g. `{"cacheHitRatio":0.93,"diskBytes":1048576,"keys":1200,"lastArchive":{"date":"2026-11-15T10:00:00Z","name":"zestdb_archive_2026-11-15_10-00-00.123456789.zip"}}`. `keys` counts expired keys until the next compaction drops them; `diskBytes` is the size of every file of `DbPath`; `cacheHitRatio` is the share of `get` / `getby` served from the cache since startup (`null` before the first read); `lastArchive` is `null` without an archive. `replication` is `{"historyId":"...","nextSeq":1500,"replicas":2,"role":"primary"}` on a primary (`nextSeq`: the sequence number of its next write; `replicas`: the replicas streaming from it), and `{"connected":true,"nextSeq":1500,"primary":"10.0.0.1:7321","role":"replica"}` on a replica (`nextSeq`: the next write it expects). A replica's lag is its primary's `nextSeq` minus its own. |
+| `user add <name> "<password>" [role]` | Create a user; the role is `read`, `write` (the default), `admin` or `replica` (see [managing users](configuration.md#managing-users-at-runtime)). |
+| `user passwd <name> "<password>"` | Change a user's password and close its open connections. |
+| `user role <name> <role>` | Change a user's role; its open connections get it from their next command. |
+| `user del <name>` | Delete a user and close its open connections. |
+| `user ls` | List the users and their roles as a JSON array, sorted by name (e.g. `[{"role":"admin","user":"root"}]`). |
 | `help` / `h` | Print command and usage help. |
 
-`script`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). `useSSL`, the ports and the connection limits can only be changed in `config.yaml`, followed by a restart.
+`script`, `user`, `scfg`, `reload`, `gcfg`, `save`, `restore`, `lsaves` and `flush` require the `admin` role; `call` and the commands that write require the `write` role (see [roles](configuration.md#users-and-roles)). A replica refuses `call`, `restore` and every write from its clients with code `312` (see [replication](configuration.md#replication)). `useSSL`, the ports, the connection limits and the `replication` block can only be changed in `config.yaml`, followed by a restart.
 
 ## Values
 
@@ -107,7 +113,7 @@ Changes made with `scfg` apply at once and are written back to `config.yaml`.
 | `MaxKeySize` | int | Cannot exceed the internal limit (256). |
 | `MaxValueSize` | int | Must be less than `SegSize`. |
 | `CacheSize` | int | Per-shard cache capacity. |
-| `CompactingInterval` | int | Seconds between compactions. |
+| `CompactingInterval` | int | Maximum seconds between two compactions of a shard; a shard is compacted earlier once half of its data is dead. |
 | `FlushInterval` | int | Seconds between disk syncs. |
 | `NetworkValidationStr` | string | IP allow-list regex. |
 | `isDebug` | bool | Enable debug logging (`true/false` or `1/0`). |

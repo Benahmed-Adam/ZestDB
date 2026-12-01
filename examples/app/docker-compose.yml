@@ -1,0 +1,25 @@
+# A FastAPI link shortener on ZestDB.
+services:
+  zestdb:
+    build: ../..
+    image: benahmedadam/zestdb
+    stdin_open: true # docker compose attach zestdb opens the REPL
+    tty: true
+    volumes:
+      - ./zestdb.yaml:/data/config.yaml:ro
+      - zestdb-db:/data/db
+      - zestdb-archive:/data/archive
+
+  app:
+    build: .
+    depends_on: [zestdb]
+    ports: ["8000:8000"]
+    environment:
+      ZEST_HOST: zestdb
+      ZEST_PORT: "7321"
+      ZEST_USER: app
+      ZEST_PASSWORD: app-secret
+
+volumes:
+  zestdb-db:
+  zestdb-archive:

@@ -5,24 +5,31 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <regex>
 #include <string>
 
 namespace Zest {
 
+    /// Which keys a pattern command (getby, setby, delby, count, keys) or a trigger applies to.
     struct ValidationRule {
-        std::function<bool(std::string_view)> func;
-        unsigned int limit = UINT_MAX;
+        std::function<bool(std::string_view)> func; // the key matches when it returns true; empty means every key
+        unsigned int limit = UINT_MAX;              // `lim <n>`, UINT_MAX without one
+        // Set by ShardManager during a parallel command with a limit: the rows already taken by every shard
         std::atomic<unsigned int>* globalMatchCount = nullptr;
     };
 
+    /// Permission level of a user; each role can run the commands of the ones before it.
     enum class Role {
         Read,
         Write,
-        Admin
+        Admin,
+        Replica // only for the replication link of a replica: no ordinary command
     };
 
+    /// The result of every command, sent to the client as `{"affectedRows":..,"code":..,"response":..}`.
     struct ResultType {
+        /// Part of the protocol, never renumbered: every code is described in docs/return-codes.md, keep it in sync.
         enum class Code {
             Success = 0,
 
@@ -57,6 +64,15 @@ namespace Zest {
             PermissionDenied = 301,
             SessionRevoked = 302,
             ReadOnly = 303,
+            RateLimited = 304,
+            UserExists = 305,
+            UserNotFound = 306,
+            InvalidUserName = 307,
+            InvalidRole = 308,
+            LastAdmin = 309,
+            ReplicaNotAllowed = 310,
+            NotPrimary = 311,
+            ReplicaReadOnly = 312,
 
             UnknownConfigParam = 400,
             InvalidConfigValue = 401,
@@ -77,10 +93,40 @@ namespace Zest {
             ScriptLimitExceeded = 604
         };
         Code code;
-        std::string response = "";
-        long long affectedRows = 0;
+        std::string response = "";  // the data returned, or the error message of a script error; empty otherwise
+        long long affectedRows = 0; // entries read or modified
     };
 
+    /// Rate limits of a user; an absent limit means unlimited.
+    struct UserLimits {
+        std::optional<double> rateLimit;        // commands per second
+        std::optional<double> burst;            // commands allowed at once; rateLimit when absent
+        std::optional<uint64_t> bandwidthLimit; // request bytes per second
+
+        bool unlimited() const {
+            return !rateLimit && !bandwidthLimit;
+        }
+    };
+
+    /// The `replication` block of config.yaml. Read at startup only: a reload cannot change it.
+    struct ReplicationSettings {
+        bool replica = false; // `role: replica`; every instance is a primary by default
+        // Replica side: the primary's address and the user (with the `replica` role there) to log in with
+        std::string primaryHost;
+        uint16_t primaryPort = 0;
+        std::string user;
+        std::string password;
+        std::string primaryCA; // with useSSL: the CA file the primary's certificate is checked against (unchecked if empty)
+        // Primary side: the addresses allowed to replicate (a regex) and the number of events kept for a replica to catch up
+        std::string allowedReplicasStr = ".*";
+        size_t historySize = 100000;
+
+        bool operator==(const ReplicationSettings&) const = default;
+    };
+
+    /// The configuration read from config.yaml (see docs/configuration.md for each field).
+    /// Each shard keeps a copy in which DbPath, IndexPath and WalPath point to its own files.
+    /// The initial values are the defaults of a field missing from config.yaml (loadConfig reads them from here).
     struct Settings {
         std::filesystem::path DbPath;
         std::filesystem::path IndexPath;
@@ -89,31 +135,36 @@ namespace Zest {
         std::filesystem::path SSLKeyPath;
         std::filesystem::path ArchiveStoragePath;
 
-        unsigned long SegSize;
-        unsigned int MaxKeySize;
-        unsigned int MaxValueSize;
-        unsigned int CacheSize;
-        unsigned int CompactingInterval;
-        unsigned int FlushInterval;
-        uint16_t DBPort;
-        uint16_t WebPort;
+        unsigned long SegSize = 128000;
+        unsigned int MaxKeySize = 64;
+        unsigned int MaxValueSize = 10000;
+        unsigned int CacheSize = 1000;
+        unsigned int CompactingInterval = 3600;
+        unsigned int FlushInterval = 120;
+        uint16_t DBPort = 7321;
+        uint16_t WebPort = 1237;
 
         std::regex NetworkValidation;
-        std::string NetworkValidationStr;
+        std::string NetworkValidationStr = ".*";
 
-        unsigned int ArchiveCreationDelay;
-        unsigned int ArchiveRetention;
+        unsigned int ArchiveCreationDelay = 3600;
+        unsigned int ArchiveRetention = 10;
 
-        unsigned int MaxConnections;
-        unsigned int AuthTimeout;
-        unsigned int IdleTimeout;
+        unsigned int MaxConnections = 1024;
+        unsigned int AuthTimeout = 10;
+        unsigned int IdleTimeout = 300;
 
-        bool AutoArchiveSaving;
-        bool isDebug;
-        bool useSSL;
-        bool jsonOnly;
-        bool readOnly;
-        bool fsyncOnWrite;
+        bool AutoArchiveSaving = true;
+        bool isDebug = false;
+        bool useSSL = false;
+        bool jsonOnly = false;
+        bool readOnly = false;
+        bool fsyncOnWrite = true;
+
+        UserLimits defaultLimits; // the top-level rateLimit, burst and bandwidthLimit, for the users that set none
+
+        ReplicationSettings replication;
+        std::regex AllowedReplicas{ ".*" };
     };
 
 } // namespace Zest

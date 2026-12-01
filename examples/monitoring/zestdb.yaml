@@ -1,0 +1,8 @@
+DbPath: /data/db
+ArchiveStoragePath: /data/archive
+NetworkValidation: '.*' # Prometheus scrapes /metrics from the Compose network
+
+users:
+  - user: demo # demo/demo
+    role: write
+    tokenHash: 5a352900b94109dafa2942adf0d536ccc7fc9240cf47bba094b4e2266f67ccea

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Coffee gear</h1>
+<p class="muted">Catalog read from <b>{{ node }}</b> in {{ '%.1f'|format(ms) }} ms (<code>getby</code> on a replica, role <code>read</code>; the next page load asks the other one).</p>
+<div class="grid">
+  {% for p in items %}
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;gap:.5rem"><b>{{ p.name }}</b>
+      {% if p.sale %}<span class="tag" title="sale:{{ p.id }} expires with its TTL">-{{ p.sale }} % · {{ (p.sale_ttl // 60) if p.sale_ttl > 0 else '∞' }} min</span>{% endif %}</div>
+    <p class="muted" style="margin:.25rem 0 .75rem">{{ p.description }}</p>
+    <p>{% if p.sale %}<span class="old">{{ '%.2f'|format(p.price / 100) }} €</span> {% endif %}
+      <span class="price">{{ '%.2f'|format(p.final / 100) }} €</span> · <span class="muted">{{ p.stock }} in stock</span></p>
+    {% if user %}
+    <form method="post" action="/cart/add"><input type="hidden" name="pid" value="{{ p.id }}"><button {{ 'disabled' if p.stock <= 0 }}>Add to cart</button></form>
+    {% endif %}
+  </div>
+  {% else %}<p>No product yet.</p>{% endfor %}
+</div>
+{% if not user %}<p><a href="/login">Log in</a> to buy.</p>{% endif %}
+{% endblock %}
