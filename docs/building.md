@@ -128,12 +128,12 @@ In CI, the summary is shown on the run's page and the HTML report is attached as
 
 ## Continuous integration
 
-- `c-cpp.yml` (workflow `CI`) runs on every push to `main` and `dev`, and on every pull request into them.
+- `c-cpp.yml` (workflow `CI`) runs on every pull request into `main` and `dev`. It does not run again after the merge: the rulesets of both branches only accept a pull request whose checks passed, with the branch up to date, so the merge commit holds code already tested.
   - The jobs `build` and `build-windows` build and test on Linux and on Windows (MSVC).
   - `format`, `clang-tidy`, `sanitize-asan`, `sanitize-tsan` and `coverage` run the [code quality checks](#code-quality-checks).
-  - On pull requests, the job `docker` then checks that the image builds.
+  - The job `docker` then checks that the image builds.
   - A new push to a pull request cancels the run of its previous commit.
-- `docker.yml` runs once `CI` passes on a push to `main` or `dev` (a merged pull request), builds the image once and pushes it to Docker Hub:
+- `docker.yml` runs on each push to `main` or `dev` (a merged pull request), builds the image and pushes it to Docker Hub:
   - from `main`: `latest` and `sha-<commit>`;
   - from `dev`: `dev` and `dev-sha-<commit>`.
 

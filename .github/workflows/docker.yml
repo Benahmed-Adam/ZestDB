@@ -1,27 +1,26 @@
 name: Docker
 
-# Publishes the image once CI passed on a push to main or dev (a merged pull request):
+# Publishes the image on each push to main or dev. The rulesets only let a pull request whose CI passed reach them,
+# so the code was tested before the merge:
 #   main -> benahmedadam/zestdb:latest and :sha-<commit>
 #   dev  -> benahmedadam/zestdb:dev and :dev-sha-<commit>
 on:
-  workflow_run:
-    workflows: [ "CI" ]
-    types: [ completed ]
+  push:
     branches: [ main, dev ]
+
+concurrency:
+  group: docker-${{ github.ref }}
 
 jobs:
   push:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v4
-      with:
-        ref: ${{ github.event.workflow_run.head_sha }}
     - id: tags
       env:
-        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        BRANCH: ${{ github.event.workflow_run.head_branch }}
+        HEAD_SHA: ${{ github.sha }}
+        BRANCH: ${{ github.ref_name }}
       run: |
         short="${HEAD_SHA::7}"
         if [ "$BRANCH" = "main" ]; then

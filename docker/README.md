@@ -11,7 +11,7 @@ ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has 
 - Zip archives with retention, and `restore`
 - HTTP stats server, with Prometheus metrics
 
-Source and full documentation: https://github.com/Benahmed-Adam/ZestDB
+Source and full documentation: https://github.com/ZestDB-HQ/ZestDB
 
 ## Quick start
 
@@ -50,7 +50,7 @@ zestdb> g name
 
 ## Configuration and users
 
-The image ships **with no user account**, so no TCP client can authenticate until you mount your own `config.yaml` over `/data/config.yaml`. Start from [the image's default one](https://github.com/Benahmed-Adam/ZestDB/blob/main/docker/config.yaml) and add your users:
+The image ships **with no user account**, so no TCP client can authenticate until you mount your own `config.yaml` over `/data/config.yaml`. Start from [the image's default one](https://github.com/ZestDB-HQ/ZestDB/blob/main/docker/config.yaml) and add your users:
 
 ```yaml
 users:
@@ -65,7 +65,7 @@ Compute the hash with:
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
 
-Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/protocol.md), and the [reference Python client](https://github.com/Benahmed-Adam/ZestDB/blob/main/benchmark/zest_client.py).
+Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the [reference Python client](https://github.com/ZestDB-HQ/ZestDB/blob/main/benchmark/zest_client.py).
 
 The image's default configuration differs from the repository's:
 
@@ -75,7 +75,7 @@ The image's default configuration differs from the repository's:
 | `fsyncOnWrite` | `false` | Faster writes. Set it to `true` if every write must reach the disk before it is acknowledged. |
 | `AutoArchiveSaving` | `false` | No automatic archive. Use `save`, or set it to `true` for an archive every `ArchiveCreationDelay` seconds. |
 
-All the settings are described in [the configuration page](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/configuration.md).
+All the settings are described in [the configuration page](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/configuration.md).
 
 ## Lua scripts
 
@@ -88,7 +88,7 @@ Scripts live in `/data/db/scripts/<name>.lua` and are loaded at startup. Two way
   ```
   The folder is read-only, so `script load` and `script del` then fail with code `502`.
 
-See [the scripting guide](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/Benahmed-Adam/ZestDB/tree/main/examples/lua-scripts).
+See [the scripting guide](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/lua-scripts).
 
 ## Replication
 
@@ -102,11 +102,11 @@ replication:
   password: <repl's password>
 ```
 
-The replica gets a full sync on its first link, then streams the primary's writes, and refuses its own clients' writes with code `312`. `info` and `/metrics` show the state of the link. See [operations](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/operations.md#replication) and the [Docker Compose example with two replicas](https://github.com/Benahmed-Adam/ZestDB/tree/main/examples/replication).
+The replica gets a full sync on its first link, then streams the primary's writes, and refuses its own clients' writes with code `312`. `info` and `/metrics` show the state of the link. See [operations](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/operations.md#replication) and the [Docker Compose example with two replicas](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/replication).
 
 ## Archives
 
-`save` writes a zip of `/data/db` to `/data/archive`, and `lsaves` lists them. `restore <archive.zip>` replaces the data with one of them; the scripts loaded at that moment are kept. See [operations](https://github.com/Benahmed-Adam/ZestDB/blob/main/docs/operations.md#archives).
+`save` writes a zip of `/data/db` to `/data/archive`, and `lsaves` lists them. `restore <archive.zip>` replaces the data with one of them; the scripts loaded at that moment are kept. See [operations](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/operations.md#archives).
 
 ## Stopping
 
@@ -119,6 +119,6 @@ The replica gets a full sync on its first link, then streams the primary's write
 - `dev`: the development version (branch `dev`), for testing what comes next.
 - `dev-sha-<commit>`: a given commit of `dev`.
 
-Each tag is published once the tests pass on Linux and Windows.
+Each tag is published when a pull request is merged, once its tests passed on Linux and Windows.
 
-Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/Benahmed-Adam/ZestDB/tree/main/examples).
+Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
