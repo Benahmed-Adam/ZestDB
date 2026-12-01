@@ -6,9 +6,10 @@ ZestDB is a sharded key-value store written in C++20. Each of its 32 shards has 
 - Atomic `incr` / `decr`, `setnx` and `cas`
 - Pattern commands: `getby`, `setby`, `delby`, `count` and `keys` by prefix, suffix, substring or regex, with `lim`
 - Lua scripting: functions called in one round trip, and triggers that validate, transform or react to writes, in a sandbox
-- Users with `read`, `write` or `admin` roles, auth lockout, idle and auth timeouts
+- Replication: a primary streams its writes to replicas, which catch up after a disconnection or get a full sync
+- Users with `read`, `write`, `admin` or `replica` roles, auth lockout, idle and auth timeouts
 - Zip archives with retention, and `restore`
-- HTTP stats server
+- HTTP stats server, with Prometheus metrics
 
 Source and full documentation: https://github.com/ZestDB-HQ/ZestDB
 
@@ -26,7 +27,7 @@ docker run -dit --name zestdb \
 | Port | Use |
 | --- | --- |
 | `7321` | Database (TCP, length-prefixed frames) |
-| `1237` | HTTP stats (JSON) |
+| `1237` | HTTP stats: JSON at `/`, Prometheus metrics at `/metrics` |
 
 | Path | Content |
 | --- | --- |
@@ -54,7 +55,7 @@ The image ships **with no user account**, so no TCP client can authenticate unti
 ```yaml
 users:
   - user: alice
-    role: admin   # read, write or admin
+    role: admin   # read, write, admin or replica
     tokenHash: <sha256 of sha256("alice" + password)>
 ```
 
@@ -87,7 +88,21 @@ Scripts live in `/data/db/scripts/<name>.lua` and are loaded at startup. Two way
   ```
   The folder is read-only, so `script load` and `script del` then fail with code `502`.
 
-See [the scripting guide](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/scripts_examples).
+See [the scripting guide](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/scripting.md) and [ready-to-use examples](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/lua-scripts).
+
+## Replication
+
+A container is a primary by default. To run a replica, give it a config whose `replication` block names its primary, and a user of the primary with the `replica` role:
+
+```yaml
+replication:
+  role: replica
+  primary: zestdb-primary:7321   # host:port of the primary's DBPort
+  user: repl
+  password: <repl's password>
+```
+
+The replica gets a full sync on its first link, then streams the primary's writes, and refuses its own clients' writes with code `312`. `info` and `/metrics` show the state of the link. See [operations](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/operations.md#replication) and the [Docker Compose example with two replicas](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples/replication).
 
 ## Archives
 
@@ -95,11 +110,15 @@ See [the scripting guide](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/scr
 
 ## Stopping
 
-`docker stop zestdb` sends `SIGTERM`: ZestDB flushes every shard before exiting.
+`docker stop zestdb` sends `SIGTERM`. ZestDB stops accepting connections, lets each session finish its current request and send the reply (up to 5 seconds), then flushes every shard before exiting. Docker kills the container after 10 seconds, which leaves time for both steps.
 
 ## Tags
 
-- `latest`: the last commit of `main`.
-- `sha-<commit>`: a given commit (7 characters).
+- `latest`: the last release (branch `main`).
+- `sha-<commit>`: a given commit of `main` (7 characters).
+- `dev`: the development version (branch `dev`), for testing what comes next.
+- `dev-sha-<commit>`: a given commit of `dev`.
 
-Both are built once the tests pass on Linux and Windows.
+Each tag is published once the tests pass on Linux and Windows.
+
+Docker Compose examples (an app, Prometheus and Grafana, replication, and all of them together) are in [`examples/`](https://github.com/ZestDB-HQ/ZestDB/tree/main/examples).
