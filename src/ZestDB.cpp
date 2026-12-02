@@ -169,7 +169,7 @@ namespace Zest {
         }
 
         this->srv->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
-            if (this->isAddressAllowed(req.remote_addr)) {
+            if (this->isAddressAllowed(clientAddress(req.remote_addr))) {
                 return httplib::Server::HandlerResponse::Unhandled;
             }
             res.status = 403;
