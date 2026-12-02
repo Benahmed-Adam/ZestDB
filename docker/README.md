@@ -65,7 +65,7 @@ Compute the hash with:
 printf %s "$(printf %s "<user><password>" | sha256sum | cut -d' ' -f1)" | sha256sum | cut -d' ' -f1
 ```
 
-Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the [reference Python client](https://github.com/ZestDB-HQ/ZestDB/blob/main/benchmark/zest_client.py).
+Clients then authenticate with `Authorization: alice.<sha256("alice" + password)>`. See [the protocol](https://github.com/ZestDB-HQ/ZestDB/blob/main/docs/protocol.md), and the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py).
 
 The image's default configuration differs from the repository's:
 
