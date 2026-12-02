@@ -2,15 +2,33 @@
 
 import sys
 import time
+from collections.abc import Callable
+from typing import Any, TypeAlias, TypedDict
 
 import zestdb
 
-from common import base_parser, connect, int_list, summarize, timed, write_json
+from common import Stats, base_parser, connect, int_list, summarize, timed, write_json
 
 ANY = ...  # any result, as long as the command did not fail
 
+Command: TypeAlias = Callable[[zestdb.Pipeline, str, int, int], zestdb.Pipeline]
+"""Queues the command for key number i out of n: (pipeline, prefix, i, n)."""
+
+
+class Result(TypedDict):
+    mode: str
+    num: int
+    batch_size: int
+    requests: int
+    errors: int
+    total_time: float
+    throughput: float
+    per_batch_ms: Stats
+    per_cmd_ms: Stats
+
+
 # (name, queues the command for key number i out of n, expected result), run in this order: each mode relies on the state the previous ones left
-MODES = [
+MODES: list[tuple[str, Command, object]] = [
     ("set", lambda pipe, p, i, n: pipe.set(f"{p}{i}", f"v_{i}"), None),
     ("get", lambda pipe, p, i, n: pipe.get(f"{p}{i}"), ANY),
     # As many reads as get, cycling over 1% of the keys: the case a cache is for
@@ -34,12 +52,12 @@ MODES = [
 ]
 
 
-def count_errors(results: list, expected) -> int:
+def count_errors(results: list[Any], expected: object) -> int:
     """Count the failed commands and the results that differ from the expected one (some modes expect a refusal, e.g. False)."""
     return sum(1 for r in results if isinstance(r, zestdb.ZestError) or (expected is not ANY and r != expected))
 
 
-def run(client, mode: str, command, expected, num: int, batch_size: int, prefix: str) -> dict:
+def run(client: zestdb.Client, mode: str, command: Command, expected: object, num: int, batch_size: int, prefix: str) -> Result:
     latencies: list[float] = []
     errors = 0
     pipe = client.pipeline(raise_on_error=False)
@@ -57,7 +75,7 @@ def run(client, mode: str, command, expected, num: int, batch_size: int, prefix:
         "mode": mode.upper(),
         "num": num,
         "batch_size": batch_size,
-        "requests": stats["count"],
+        "requests": int(stats["count"]),
         "errors": errors,
         "total_time": total,
         "throughput": num / total,
@@ -66,7 +84,7 @@ def run(client, mode: str, command, expected, num: int, batch_size: int, prefix:
     }
 
 
-def print_card(r: dict) -> None:
+def print_card(r: Result) -> None:
     b, c = r["per_batch_ms"], r["per_cmd_ms"]
     print("=" * 62)
     print(f"  {r['mode']} — {r['num']:,} entries | batch={r['batch_size']:,}")
@@ -96,7 +114,7 @@ def main() -> None:
         p.error(f"unknown mode(s): {', '.join(unknown)}")
 
     client = connect(args)
-    results = []
+    results: list[Result] = []
     for num in args.entries:
         for batch_size in args.batches:
             if batch_size > num:

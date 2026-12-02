@@ -3,11 +3,18 @@ import json
 import statistics
 import time
 import warnings
+from collections.abc import Mapping, Sequence
+from typing import Any, TypeAlias
 
 import zestdb
 
 # The benchmark talks to a local test server: the warning about an unencrypted or unverified connection is expected
 warnings.filterwarnings("ignore", category=zestdb.InsecureConnectionWarning)
+
+ConnArgs: TypeAlias = tuple[str, int, str, str, bool]
+"""host, port, user, password, tls: plain values, picklable for worker processes."""
+Stats: TypeAlias = dict[str, float]
+"""count, avg, med, p95, p99, best and worst of a list of latencies."""
 
 
 def base_parser(description: str) -> argparse.ArgumentParser:
@@ -21,8 +28,8 @@ def base_parser(description: str) -> argparse.ArgumentParser:
     return p
 
 
-def conn_args(args: argparse.Namespace) -> tuple:
-    """Plain values (picklable for worker processes) to pass to connect_with(*conn_args(args))."""
+def conn_args(args: argparse.Namespace) -> ConnArgs:
+    """The values to pass to connect_with(*conn_args(args))."""
     return (args.host, args.port, args.user, args.password, args.ssl)
 
 
@@ -35,14 +42,14 @@ def connect(args: argparse.Namespace) -> zestdb.Client:
     return connect_with(*conn_args(args))
 
 
-def timed(pipe: zestdb.Pipeline) -> tuple[float, list]:
+def timed(pipe: zestdb.Pipeline) -> tuple[float, list[Any]]:
     """Send the queued commands, return (latency in ms, results; failed commands as exceptions)."""
     t0 = time.perf_counter()
     results = pipe.execute()
     return (time.perf_counter() - t0) * 1000.0, results
 
 
-def summarize(latencies_ms: list[float]) -> dict:
+def summarize(latencies_ms: list[float]) -> Stats:
     s = sorted(latencies_ms)
     n = len(s)
     return {
@@ -60,7 +67,7 @@ def int_list(text: str) -> list[int]:
     return [int(x.replace("_", "")) for x in text.split(",")]
 
 
-def write_json(path: str | None, results: list[dict]) -> None:
+def write_json(path: str | None, results: Sequence[Mapping[str, object]]) -> None:
     if path:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)

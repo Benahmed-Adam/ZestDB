@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 
 import sys
+from collections.abc import Callable
+from typing import TypeAlias, TypedDict
 
 import zestdb
 from zestdb import Match
 
-from common import base_parser, connect, summarize, timed, write_json
+from common import Stats, base_parser, connect, summarize, timed, write_json
 
 POPULATE_BATCH = 10_000
 
+Queue: TypeAlias = Callable[[zestdb.Pipeline], zestdb.Pipeline]
+"""Queues the measured command in a pipeline."""
 
-def populate(client, num: int) -> None:
+
+class Result(TypedDict):
+    scenario: str
+    rows: int
+    latency_ms: Stats
+
+
+def populate(client: zestdb.Client, num: int) -> None:
     pipe = client.pipeline()
     for i in range(num):
         prefix = "bench_user:" if i % 2 == 0 else "bench_order:"
@@ -19,8 +30,8 @@ def populate(client, num: int) -> None:
             pipe.execute()
 
 
-def scenarios() -> list[tuple[str, object]]:
-    """(name, queues the command in a pipeline); delete_by runs once, the others --repeat times."""
+def scenarios() -> list[tuple[str, Queue]]:
+    """delete_by runs once, the others --repeat times."""
     return [
         ("count all", lambda p: p.count()),
         ("count prefix", lambda p: p.count(Match.PREFIX, "bench_user:")),
@@ -43,15 +54,16 @@ def scenarios() -> list[tuple[str, object]]:
     ]
 
 
-def rows(result) -> int:
+def rows(result: object) -> int:
     """Keys read or changed: a count, or the size of the returned keys or entries."""
     if isinstance(result, int):
         return result
     return len(result) if isinstance(result, (list, dict)) else 0
 
 
-def measure(client, name: str, queue, runs: int) -> dict:
-    latencies, result = [], None
+def measure(client: zestdb.Client, name: str, queue: Queue, runs: int) -> Result:
+    latencies: list[float] = []
+    result: object = None
     pipe = client.pipeline()
     for _ in range(runs):
         queue(pipe)
@@ -60,7 +72,7 @@ def measure(client, name: str, queue, runs: int) -> dict:
         except zestdb.ZestError as e:
             sys.exit(f"{name!r} failed: {e}")
         latencies.append(ms)
-    out = {"scenario": name, "rows": rows(result), "latency_ms": summarize(latencies), "response": result}
+    out: Result = {"scenario": name, "rows": rows(result), "latency_ms": summarize(latencies)}
     print(f"  {name:<26} {out['rows']:>8,} rows  {out['latency_ms']['med']:>10.2f} ms (median)")
     return out
 
@@ -78,17 +90,14 @@ def main() -> None:
     populate(client, args.entries)
     print("done")
 
-    results = []
+    results: list[Result] = []
     if args.archive:
         results.append(measure(client, "save", lambda p: p.admin.save(), 1))
         results.append(measure(client, "lsaves", lambda p: p.admin.list_saves(), args.repeat))
-        latest = results[-1]["response"][-1]
+        latest = client.admin.list_saves()[-1]
         results.append(measure(client, "restore", lambda p: p.admin.restore(latest), 1))
     for name, queue in scenarios():
         results.append(measure(client, name, queue, 1 if name.startswith("delby") else args.repeat))
-    for r in results:
-        del r["response"]
-
     client.close()
 
     print("\n" + "=" * 92)

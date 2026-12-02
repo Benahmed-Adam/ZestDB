@@ -1,19 +1,39 @@
 #!/usr/bin/env python3
 
+import argparse
 import multiprocessing as mp
 import sys
 import time
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Barrier
+from typing import TypeAlias, TypedDict
 
 import zestdb
 from zestdb import Match
 
-from common import base_parser, conn_args, connect, connect_with, int_list, summarize, timed, write_json
+from common import ConnArgs, Stats, base_parser, conn_args, connect, connect_with, int_list, summarize, timed, write_json
 
 
 HOT_PREFIX = "bench_conc_hot_"
 
+WorkerResult: TypeAlias = tuple[float, float, list[float], int]
+"""Start and end time, latency of each batch in ms, errors."""
 
-def command(pipe, workload: str, wid: int, i: int, read_pct: int, hot_keys: int) -> None:
+
+class Result(TypedDict):
+    clients: int
+    ops: int
+    batch_size: int
+    workload: str
+    read_pct: int
+    errors: int
+    lost: int
+    wall_time: float
+    throughput: float
+    per_batch_ms: Stats
+
+
+def command(pipe: zestdb.Pipeline, workload: str, wid: int, i: int, read_pct: int, hot_keys: int) -> None:
     if workload == "incr":
         # Every client increments the same few counters: measures contention on the shard locks
         pipe.incr(f"{HOT_PREFIX}{i % hot_keys}")
@@ -25,7 +45,7 @@ def command(pipe, workload: str, wid: int, i: int, read_pct: int, hot_keys: int)
         pipe.set(k, f"v{i}")
 
 
-def worker(client_args: tuple, wid: int, ops: int, batch_size: int, read_pct: int, workload: str, hot_keys: int, barrier, results) -> None:
+def worker(client_args: ConnArgs, wid: int, ops: int, batch_size: int, read_pct: int, workload: str, hot_keys: int, barrier: Barrier, results: "Queue[WorkerResult]") -> None:
     client = connect_with(*client_args)
     pipe = client.pipeline(raise_on_error=False)
     if workload == "getset":
@@ -35,7 +55,8 @@ def worker(client_args: tuple, wid: int, ops: int, batch_size: int, read_pct: in
                 pipe.execute()
     barrier.wait()
 
-    latencies, errors = [], 0
+    latencies: list[float] = []
+    errors = 0
     t_start = time.perf_counter()
     for i in range(ops):
         command(pipe, workload, wid, i, read_pct, hot_keys)
@@ -47,14 +68,15 @@ def worker(client_args: tuple, wid: int, ops: int, batch_size: int, read_pct: in
     client.close()
 
 
-def hot_total(client) -> int:
-    return sum(client.get_by(Match.PREFIX, HOT_PREFIX).values())
+def hot_total(client: zestdb.Client) -> int:
+    return sum(v for v in client.get_by(Match.PREFIX, HOT_PREFIX).values() if isinstance(v, int))
 
 
-def run(args, client, clients: int) -> dict:
+def run(args: argparse.Namespace, client: zestdb.Client, clients: int) -> Result:
     if args.workload == "incr":
         client.delete_by(Match.PREFIX, HOT_PREFIX)
-    barrier, results = mp.Barrier(clients), mp.Queue()
+    barrier = mp.Barrier(clients)
+    results: "Queue[WorkerResult]" = mp.Queue()
     procs = [mp.Process(target=worker, args=(conn_args(args), w, args.ops, args.batch, args.read_pct, args.workload, args.hot_keys, barrier, results)) for w in range(clients)]
     for proc in procs:
         proc.start()
@@ -90,7 +112,7 @@ def main() -> None:
     args = p.parse_args()
 
     client = connect(args)
-    results = []
+    results: list[Result] = []
     for n in args.clients:
         sys.stdout.write(f"{n:>3} client(s) ... ")
         sys.stdout.flush()
