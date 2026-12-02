@@ -84,7 +84,10 @@ static int run(int argc, char** argv) {
 
     std::thread ioThread([&db]() { db.ioContext().run(); });
 
-    db.httpServer().listen("0.0.0.0", db.getSettings().WebPort);
+    // httplib's IPv6 socket also accepts IPv4 clients (IPV6_V6ONLY off)
+    if (!db.httpServer().listen(Zest::dualStackAvailable() ? "::" : "0.0.0.0", db.getSettings().WebPort)) {
+        Zest::ZestLog(Zest::LogLevel::Error, std::format("HTTP server: cannot listen on port {}", db.getSettings().WebPort));
+    }
 
     cmdThread.join();
     ioThread.join();

@@ -26,6 +26,12 @@ namespace Zest {
     class ZestDB;
     class UserLimiter;
 
+    /// True if this host can listen on IPv6 and IPv4 with one socket (false where IPv6 is disabled, as in some containers).
+    bool dualStackAvailable();
+    /// The address of a client as the logs and allow-lists show it: an IPv4 client of a dual-stack socket arrives as
+    /// `::ffff:10.0.0.1`, which gives `10.0.0.1`. Other addresses are returned as is.
+    std::string clientAddress(std::string address);
+
     /// A client connection, plain or TLS; the session code is written once for both through std::visit.
     using ZestStream = std::variant<tcp::socket, asio::ssl::stream<tcp::socket>>;
 
@@ -175,6 +181,8 @@ namespace Zest {
         void do_accept();
         /// One io_context per hardware thread.
         static std::vector<std::unique_ptr<asio::io_context>> makeWorkers();
+        /// Listens on `port` for IPv6 and IPv4 clients, or IPv4 only where dualStackAvailable() is false.
+        static tcp::acceptor listenOn(asio::io_context& io, uint16_t port);
 
         static constexpr std::chrono::seconds DRAIN_TIMEOUT{ 5 };
 

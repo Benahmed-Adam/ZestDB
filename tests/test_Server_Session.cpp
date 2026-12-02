@@ -99,8 +99,8 @@ public:
     asio::io_context ctx;
     asio::ip::tcp::socket sock{ ctx };
 
-    Client() {
-        sock.connect({ asio::ip::make_address("127.0.0.1"), TEST_DB_PORT });
+    explicit Client(const char* address = "127.0.0.1") {
+        sock.connect({ asio::ip::make_address(address), TEST_DB_PORT });
     }
 
     std::string sendRaw(const std::string& bytes) {
@@ -284,6 +284,28 @@ TEST_CASE_METHOD(SessionFixture, "Session locks a user out after repeated failed
 
     Client other;
     REQUIRE(login(other, "reader", "r").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+}
+
+TEST_CASE("clientAddress unwraps IPv4-mapped addresses only", "[session][ipv6]") {
+    REQUIRE(clientAddress("::ffff:10.0.0.1") == "10.0.0.1");
+    REQUIRE(clientAddress("127.0.0.1") == "127.0.0.1");
+    REQUIRE(clientAddress("::1") == "::1");
+    REQUIRE(clientAddress("::ffff:a00:1") == "::ffff:a00:1");
+}
+
+TEST_CASE_METHOD(SessionFixture, "Session accepts IPv6 clients, and IPv4 clients keep their IPv4 address", "[session][ipv6]") {
+    REQUIRE(db->execCmd(R"(scfg NetworkValidationStr ^(127\.0\.0\.1|::1)$)").code == ResultType::Code::Success);
+    Client v4;
+    REQUIRE(login(v4, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+    if (!dualStackAvailable()) {
+        SKIP("IPv6 is not available on this host");
+    }
+    Client v6("::1");
+    REQUIRE(login(v6, "bob", "bob").find(codeOf(ResultType::Code::Success)) != std::string::npos);
+
+    REQUIRE(db->execCmd(R"(scfg NetworkValidationStr ^127\.0\.0\.1$)").code == ResultType::Code::Success);
+    Client refused("::1");
+    REQUIRE(login(refused, "bob", "bob").find("unauthorized") != std::string::npos);
 }
 
 TEST_CASE_METHOD(SessionFixture, "Session passes its user and role to the scripts", "[session][scripts]") {
