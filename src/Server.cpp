@@ -51,7 +51,7 @@ namespace Zest {
             this->close_stream();
             return;
         }
-        this->remote_ip_ = remote.address().to_string();
+        this->remote_ip_ = clientAddress(remote.address().to_string());
 
         if (!this->db_.isAddressAllowed(this->remote_ip_)) {
             ZestLog(LogLevel::Warning, std::format("Session: Unauthorized IP: {}", this->remote_ip_));
@@ -563,6 +563,46 @@ namespace Zest {
         }
     }
 
+    bool dualStackAvailable() {
+        asio::io_context io;
+        tcp::acceptor probe(io);
+        std::error_code ec;
+        static_cast<void>(probe.open(tcp::v6(), ec));
+        if (!ec) {
+            static_cast<void>(probe.set_option(asio::ip::v6_only(false), ec));
+        }
+        if (!ec) {
+            static_cast<void>(probe.bind(tcp::endpoint(asio::ip::address_v6::any(), 0), ec));
+        }
+        return !ec;
+    }
+
+    std::string clientAddress(std::string address) {
+        constexpr std::string_view mapped = "::ffff:";
+        if (address.starts_with(mapped) && address.find('.') != std::string::npos) {
+            address.erase(0, mapped.size());
+        }
+        return address;
+    }
+
+    tcp::acceptor Server::listenOn(asio::io_context& io, uint16_t port) {
+        const bool dualStack = dualStackAvailable();
+        if (!dualStack) {
+            ZestLog(LogLevel::Warning, "Server: IPv6 is not available on this host, listening on IPv4 only");
+        }
+        const tcp::endpoint endpoint(dualStack ? tcp::v6() : tcp::v4(), port);
+        tcp::acceptor acceptor(io);
+        acceptor.open(endpoint.protocol());
+        if (dualStack) {
+            // Off by default on Windows: without it, an IPv6 socket refuses IPv4 clients
+            acceptor.set_option(asio::ip::v6_only(false));
+        }
+        acceptor.set_option(tcp::acceptor::reuse_address(true));
+        acceptor.bind(endpoint);
+        acceptor.listen();
+        return acceptor;
+    }
+
     std::vector<std::unique_ptr<asio::io_context>> Server::makeWorkers() {
         std::vector<std::unique_ptr<asio::io_context>> workers;
         const unsigned int threads = std::max(1u, std::thread::hardware_concurrency());
@@ -576,7 +616,7 @@ namespace Zest {
     Server::Server(asio::io_context&, uint16_t port, ZestDB& db)
         : workers_(makeWorkers()),
           ssl_context_(asio::ssl::context::tls_server),
-          acceptor_(*workers_[0], tcp::endpoint(tcp::v4(), port)),
+          acceptor_(listenOn(*workers_[0], port)),
           accept_retry_timer_(*workers_[0]),
           db_(db),
           useSSL_(db.getSettings().useSSL),
