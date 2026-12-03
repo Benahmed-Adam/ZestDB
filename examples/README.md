@@ -24,9 +24,9 @@ A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redire
 
 - http://localhost:8000: the web page.
 - http://localhost:8000/docs: the JSON API (`POST /api/links`, `GET /api/links/{code}`, `DELETE ...`, `GET /api/stats` for `info`).
-- [`zest.py`](app/zest.py) is a minimal client: framing, authentication, batches, quoting and reconnection, in 70 lines.
+- It talks to ZestDB through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py): one connection, typed commands and pipelines.
 
-To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml):
+To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml) (Python 3.11+):
 
 ```bash
 cd app
@@ -41,6 +41,9 @@ uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASS
 
 To put some load on it, from the repository root (user `demo`/`demo`):
 
+```bash
+pip install -r benchmark/requirements.txt
+```
 ```bash
 python benchmark/bench_kv.py --user demo --password demo --entries 100000 --batches 1000
 ```
@@ -78,7 +81,7 @@ A coffee gear shop on one primary and two replicas, with Prometheus and Grafana.
 | `grafana` | http://localhost:3000, home dashboard: the cluster |
 | `prometheus` | http://localhost:9090 |
 
-The shop writes to the primary as `shop` (role `write`) and reads its catalog from a replica as `reader` (role `read`), in turn. Each page ends with the list of ZestDB commands it sent, with the node, the code and the time of each.
+The shop writes to the primary as `shop` (role `write`) and reads its catalog from a replica as `reader` (role `read`), in turn. It uses [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py), and [`zest.py`](full/app/zest.py) records each of its calls: each page ends with the list of calls it made, with the node, the code and the time of each.
 
 - **Shop:** accounts (`setnx`), sessions renewed on every page (`expire`), a cart of counters (`incr`, `decr`, `persist`, `delby`), sales that expire (`setex`, `ttl`). Orders go through [`shop.lua`](full/app/shop.lua): `call checkout` takes the stock of every line or of none, and its triggers check prices and sales, delete a product's keys with it, and audit each order.
 - **Admin panel** (`/admin`):
