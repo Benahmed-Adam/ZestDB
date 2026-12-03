@@ -26,7 +26,7 @@ A link shortener: `link:<code>` holds the URL, `clicks:<code>` counts the redire
 - http://localhost:8000/docs: the JSON API (`POST /api/links`, `GET /api/links/{code}`, `DELETE ...`, `GET /api/stats` for `info`).
 - It talks to ZestDB through the official Python client, [zestdb-py](https://github.com/ZestDB-HQ/zestdb-py): one connection, typed commands and pipelines.
 
-To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml):
+To run the app without Docker, against a server on `127.0.0.1:7321` with the user of [`app/zestdb.yaml`](app/zestdb.yaml) (Python 3.11+):
 
 ```bash
 cd app
@@ -41,6 +41,9 @@ uvicorn main:app --reload        # ZEST_HOST, ZEST_PORT, ZEST_USER and ZEST_PASS
 
 To put some load on it, from the repository root (user `demo`/`demo`):
 
+```bash
+pip install -r benchmark/requirements.txt
+```
 ```bash
 python benchmark/bench_kv.py --user demo --password demo --entries 100000 --batches 1000
 ```

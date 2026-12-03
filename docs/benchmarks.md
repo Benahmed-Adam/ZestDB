@@ -114,6 +114,7 @@ The per-command statistics are visible on `http://localhost:1237` while the scri
 **Setup**
 
 - Client and server on the same machine: WSL2 Ubuntu, localhost.
+- Measured before the scripts moved to zestdb-py, with a client that sent raw frames and did not decode the replies. The current scripts also time zestdb-py's decoding, so rerun them before comparing.
 - Server config: `CacheSize: 2000`, `FlushInterval: 10`, `fsyncOnWrite: false`, automatic archiving off.
 
 **Outcome**: 0 errors across every run, and 0 lost increments.

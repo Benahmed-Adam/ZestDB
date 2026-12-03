@@ -20,4 +20,6 @@ python3 benchmark/bench_kv.py --cleanup
 
 Every script accepts `--host`, `--port`, `--user`, `--password`, `--ssl` and `--json <file>`. The scripts write many keys, and `bench_bulk.py --archive` replaces the database: never run them against real data.
 
+The scripts are typed: `mypy --strict .` passes when run from `benchmark/` with zestdb-py installed.
+
 **[Full guide, results and analysis ->](../docs/benchmarks.md)**

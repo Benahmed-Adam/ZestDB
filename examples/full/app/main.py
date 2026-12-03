@@ -13,12 +13,14 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from zestdb import FunctionNotFoundError, Match, ScriptingError, ZestError
@@ -40,7 +42,7 @@ replica_names = [f"replica{i + 1}" for i in range(len(REPLICAS))]
 readers = [Node(name, a, "reader", os.environ.get("ZEST_READER_PASSWORD", "reader-secret")) for name, a in zip(replica_names, REPLICAS)]
 admins = {"primary": Node("primary", PRIMARY, "admin", os.environ.get("ZEST_ADMIN_PASSWORD", "admin-secret"))}
 admins.update({name: Node(name, a, "admin", os.environ.get("ZEST_ADMIN_PASSWORD", "admin-secret")) for name, a in zip(replica_names, REPLICAS)})
-next_reader = itertools.cycle(range(len(readers))) if readers else None
+next_reader = itertools.cycle(range(len(readers)))
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 SCRIPT = (Path(__file__).parent / "shop.lua").read_text()
 
@@ -51,6 +53,12 @@ SEED = [
     ("mug", "Enamel mug", "350 ml", 1200, 100),
     ("filters", "Paper filters", "Pack of 100", 650, 250),
 ]
+
+
+class SessionUser(TypedDict):
+    name: str
+    admin: bool
+    session_ttl: int
 
 
 # --- helpers -------------------------------------------------------------------------------------------------------
@@ -81,7 +89,7 @@ def redirect(path: str, msg: str = "", err: str = "") -> RedirectResponse:
     return RedirectResponse(path + ("?" + query.replace(" ", "+") if query else ""), status_code=303)
 
 
-def check(pattern: re.Pattern, value: str, what: str) -> str:
+def check(pattern: re.Pattern[str], value: str, what: str) -> str:
     if not pattern.fullmatch(value):
         raise HTTPException(422, f"invalid {what}")
     return value
@@ -115,7 +123,7 @@ def seed() -> None:
 
 
 @asynccontextmanager
-async def lifespan(_):
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     wait_for_primary()
     load_script()
     seed()
@@ -126,13 +134,13 @@ app = FastAPI(title="ZestShop", lifespan=lifespan)
 
 
 @app.middleware("http")
-async def record_commands(request: Request, call_next):
+async def record_commands(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     trace.set([])
     return await call_next(request)
 
 
 @app.exception_handler(ZestError)
-def zest_error(request: Request, error: ZestError):
+def zest_error(request: Request, error: ZestError) -> Response:
     if request.url.path.startswith("/admin/api") or request.method == "GET":
         return JSONResponse({"detail": str(error)}, status_code=502)
     return redirect(urlparse(request.headers.get("referer", "/")).path or "/", err=str(error))
@@ -140,7 +148,7 @@ def zest_error(request: Request, error: ZestError):
 
 # --- accounts and sessions -----------------------------------------------------------------------------------------
 
-def current_user(request: Request) -> dict | None:
+def current_user(request: Request) -> SessionUser | None:
     sid = request.cookies.get("sid", "")
     if not re.fullmatch(r"[0-9a-f]{32}", sid):
         return None
@@ -150,40 +158,40 @@ def current_user(request: Request) -> dict | None:
     if not isinstance(name, str):
         return None
     account = shop.get(f"account:{name}")
-    if account is None:
+    if not isinstance(account, dict):
         return None
-    return {"name": name, "admin": account.get("admin", False), "session_ttl": ttl}
+    return {"name": name, "admin": bool(account.get("admin", False)), "session_ttl": ttl}
 
 
-def require_user(request: Request) -> dict:
+def require_user(request: Request) -> SessionUser:
     user = current_user(request)
     if user is None:
         raise HTTPException(303, headers={"Location": "/login?err=Log+in+first"})
     return user
 
 
-def require_admin(request: Request) -> dict:
+def require_admin(request: Request) -> SessionUser:
     user = require_user(request)
     if not user["admin"]:
         raise HTTPException(403, "admins only")
     return user
 
 
-def render(request: Request, name: str, user: dict | None, **context) -> HTMLResponse:
+def render(request: Request, name: str, user: SessionUser | None, **context: Any) -> HTMLResponse:
     return templates.TemplateResponse(request, name, {
         "user": user, "msg": request.query_params.get("msg"), "err": request.query_params.get("err"),
         "commands": trace.get() or [], "grafana": GRAFANA_URL, "prometheus": PROMETHEUS_URL, **context})
 
 
 @app.get("/login", response_class=HTMLResponse)
-def login_page(request: Request):
+def login_page(request: Request) -> HTMLResponse:
     return render(request, "login.html", current_user(request))
 
 
 @app.post("/login")
-def login(name: str = Form(...), password: str = Form(...)):
+def login(name: str = Form(...), password: str = Form(...)) -> RedirectResponse:
     stored = shop.get(f"account:{check(USER, name, 'user name')}")
-    if stored is not None:
+    if isinstance(stored, dict):
         if secrets.compare_digest(hash_password(password, stored["salt"])[1], stored["hash"]):
             sid = secrets.token_hex(16)
             shop.set(f"session:{sid}", name, ttl=SESSION_TTL)
@@ -194,7 +202,7 @@ def login(name: str = Form(...), password: str = Form(...)):
 
 
 @app.post("/register")
-def register(name: str = Form(...), password: str = Form(...)):
+def register(name: str = Form(...), password: str = Form(...)) -> RedirectResponse:
     check(USER, name, "user name (3 to 20 of a-z, 0-9, _)")
     salt, digest = hash_password(password)
     if not shop.setnx(f"account:{name}", {"salt": salt, "hash": digest, "admin": False}):
@@ -203,7 +211,7 @@ def register(name: str = Form(...), password: str = Form(...)):
 
 
 @app.post("/logout")
-def logout(request: Request):
+def logout(request: Request) -> RedirectResponse:
     sid = request.cookies.get("sid", "")
     if re.fullmatch(r"[0-9a-f]{32}", sid):
         shop.delete(f"session:{sid}")
@@ -214,7 +222,7 @@ def logout(request: Request):
 
 # --- shop ----------------------------------------------------------------------------------------------------------
 
-def catalog() -> tuple[list[dict], str, float]:
+def catalog() -> tuple[list[dict[str, Any]], str, float]:
     start = time.perf_counter()
     db = reader()
     products, prices, stocks, sales = (db.pipeline().get_by(Match.PREFIX, "product:").get_by(Match.PREFIX, "price:")
@@ -236,14 +244,14 @@ def catalog() -> tuple[list[dict], str, float]:
 
 
 @app.get("/", response_class=HTMLResponse)
-def home(request: Request):
+def home(request: Request) -> HTMLResponse:
     user = current_user(request)
     items, node, ms = catalog()
     return render(request, "shop.html", user, items=items, node=node, ms=ms)
 
 
 @app.post("/cart/add")
-def cart_add(pid: str = Form(...), user: dict = Depends(require_user)):
+def cart_add(pid: str = Form(...), user: SessionUser = Depends(require_user)) -> RedirectResponse:
     key = f"cart:{user['name']}:{check(PRODUCT, pid, 'product')}"
     if not shop.exists(f"product:{pid}"):
         return redirect("/", err="No such product")
@@ -253,20 +261,20 @@ def cart_add(pid: str = Form(...), user: dict = Depends(require_user)):
 
 
 @app.get("/cart", response_class=HTMLResponse)
-def cart(request: Request, user: dict = Depends(require_user)):
+def cart(request: Request, user: SessionUser = Depends(require_user)) -> HTMLResponse:
     prefix = f"cart:{user['name']}:"
     rows = []
     for key, qty in sorted(shop.get_by(Match.PREFIX, prefix).items()):
         pid = suffix(key, prefix)
         ttl, product = shop.pipeline().ttl(key).get(f"product:{pid}").execute()
-        name = product["name"] if product is not None else "(removed)"
-        rows.append({"id": pid, "qty": int(qty), "ttl": ttl, "name": name})
-    total = int(shop.call("cart_total", user["name"]) or 0)
+        name = product["name"] if isinstance(product, dict) else "(removed)"
+        rows.append({"id": pid, "qty": qty, "ttl": ttl, "name": name})
+    total = shop.call("cart_total", user["name"])
     return render(request, "cart.html", user, rows=rows, total=total)
 
 
 @app.post("/cart/change")
-def cart_change(pid: str = Form(...), delta: int = Form(...), user: dict = Depends(require_user)):
+def cart_change(pid: str = Form(...), delta: int = Form(...), user: SessionUser = Depends(require_user)) -> RedirectResponse:
     key = f"cart:{user['name']}:{check(PRODUCT, pid, 'product')}"
     left = shop.incr(key, delta) if delta > 0 else shop.decr(key, -delta)
     if left <= 0:
@@ -275,7 +283,7 @@ def cart_change(pid: str = Form(...), delta: int = Form(...), user: dict = Depen
 
 
 @app.post("/cart/keep")
-def cart_keep(user: dict = Depends(require_user)):
+def cart_keep(user: SessionUser = Depends(require_user)) -> RedirectResponse:
     keys = shop.keys(Match.PREFIX, f"cart:{user['name']}:")
     if keys:
         batch = shop.pipeline()
@@ -286,13 +294,13 @@ def cart_keep(user: dict = Depends(require_user)):
 
 
 @app.post("/cart/clear")
-def cart_clear(user: dict = Depends(require_user)):
+def cart_clear(user: SessionUser = Depends(require_user)) -> RedirectResponse:
     shop.delete_by(Match.PREFIX, f"cart:{user['name']}:")
     return redirect("/cart", msg="Cart emptied")
 
 
 @app.post("/checkout")
-def checkout(user: dict = Depends(require_user)):
+def checkout(user: SessionUser = Depends(require_user)) -> RedirectResponse:
     try:
         order = shop.call("checkout", user["name"])
     except FunctionNotFoundError:
@@ -303,18 +311,18 @@ def checkout(user: dict = Depends(require_user)):
 
 
 @app.get("/orders", response_class=HTMLResponse)
-def orders(request: Request, user: dict = Depends(require_user)):
+def orders(request: Request, user: SessionUser = Depends(require_user)) -> HTMLResponse:
     name = user["name"]
     found = shop.get_by(Match.PREFIX, f"order:{name}:")
     statuses = shop.get_by(Match.PREFIX, f"status:{name}:")
-    rows = [{**v, "status": statuses.get("status:" + suffix(k, "order:"), "?")} for k, v in sorted(found.items(), reverse=True)]
+    rows = [{**v, "status": statuses.get("status:" + suffix(k, "order:"), "?")} for k, v in sorted(found.items(), reverse=True) if isinstance(v, dict)]
     return render(request, "orders.html", user, rows=rows, count=shop.count(Match.PREFIX, f"order:{name}:"))
 
 
 # --- admin: pages and forms ----------------------------------------------------------------------------------------
 
 @app.get("/admin", response_class=HTMLResponse)
-def admin_page(request: Request, user: dict = Depends(require_admin)):
+def admin_page(request: Request, user: SessionUser = Depends(require_admin)) -> HTMLResponse:
     db = admins["primary"]
     items, _, _ = catalog()
     found, statuses, audit = (db.pipeline().get_by(Match.PREFIX, "order:").get_by(Match.PREFIX, "status:")
@@ -329,7 +337,7 @@ def admin_page(request: Request, user: dict = Depends(require_admin)):
 
 @app.post("/admin/product")
 def admin_product(pid: str = Form(...), name: str = Form(...), description: str = Form(""), price: int = Form(...),
-                  stock: int = Form(...), _: dict = Depends(require_admin)):
+                  stock: int = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     check(PRODUCT, pid, "product id (a-z, 0-9, -)")
     if not shop.setnx(f"product:{pid}", {"name": name, "description": description}):
         return redirect("/admin", err=f"{pid} exists already")
@@ -341,7 +349,7 @@ def admin_product(pid: str = Form(...), name: str = Form(...), description: str 
 
 
 @app.post("/admin/price")
-def admin_price(pid: str = Form(...), old: str = Form(...), new: str = Form(...), _: dict = Depends(require_admin)):
+def admin_price(pid: str = Form(...), old: str = Form(...), new: str = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     try:
         changed = shop.cas(f"price:{check(PRODUCT, pid, 'product')}", old, new)
     except ScriptingError as e:
@@ -352,17 +360,17 @@ def admin_price(pid: str = Form(...), old: str = Form(...), new: str = Form(...)
 
 
 @app.post("/admin/restock")
-def admin_restock(pid: str = Form(...), n: int = Form(...), _: dict = Depends(require_admin)):
+def admin_restock(pid: str = Form(...), n: int = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     left = shop.incr(f"stock:{check(PRODUCT, pid, 'product')}", n)
     return redirect("/admin", msg=f"Stock of {pid}: {left}")
 
 
 @app.post("/admin/sale")
 def admin_sale(pid: str = Form(...), action: str = Form(...), percent: int = Form(10), minutes: int = Form(60),
-               _: dict = Depends(require_admin)):
+               _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     key = f"sale:{check(PRODUCT, pid, 'product')}"
     until = int(time.time() * 1000) + minutes * 60_000
-    command = {"start": lambda: shop.set(key, percent, expire_at=until), "extend": lambda: shop.expireat(key, until),
+    command: Callable[[], object] | None = {"start": lambda: shop.set(key, percent, expire_at=until), "extend": lambda: shop.expireat(key, until),
                "permanent": lambda: shop.persist(key), "end": lambda: shop.delete(key)}.get(action)
     if command is None:
         raise HTTPException(422, "unknown action")
@@ -375,14 +383,14 @@ def admin_sale(pid: str = Form(...), action: str = Form(...), percent: int = For
 
 
 @app.post("/admin/product/delete")
-def admin_product_delete(pid: str = Form(...), _: dict = Depends(require_admin)):
+def admin_product_delete(pid: str = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     if not shop.delete(f"product:{check(PRODUCT, pid, 'product')}"):  # the product_cascade trigger removes the rest
         return redirect("/admin", err=f"No product {pid}")
     return redirect("/admin", msg=f"{pid} deleted, with its price, stock and sale")
 
 
 @app.post("/admin/orders")
-def admin_orders(action: str = Form(...), _: dict = Depends(require_admin)):
+def admin_orders(action: str = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     if action == "ship":
         n = shop.set_by(Match.PREFIX, "status:", "shipped")
         return redirect("/admin", msg=f"{n} orders marked shipped")
@@ -393,14 +401,14 @@ def admin_orders(action: str = Form(...), _: dict = Depends(require_admin)):
 
 
 @app.post("/admin/db")
-def admin_db(action: str = Form(...), archive: str = Form(""), _: dict = Depends(require_admin)):
+def admin_db(action: str = Form(...), archive: str = Form(""), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     db = admins["primary"]
     if action == "restore":
         if not re.fullmatch(r"zestdb_archive_[0-9_.-]+\.zip", archive):
             raise HTTPException(422, "invalid archive name")
         db.admin.restore(archive)
         return redirect("/admin", msg=f"Restored {archive}: the replicas get a full sync")
-    commands = {"save": db.admin.save, "flush": db.admin.flush, "reload": db.admin.reload,
+    commands: dict[str, Callable[[], object]] = {"save": db.admin.save, "flush": db.admin.flush, "reload": db.admin.reload,
                 "readonly-on": lambda: db.admin.set_config("readOnly", True), "readonly-off": lambda: db.admin.set_config("readOnly", False)}
     if action not in commands:
         raise HTTPException(422, "unknown action")
@@ -410,7 +418,7 @@ def admin_db(action: str = Form(...), archive: str = Form(""), _: dict = Depends
 
 @app.post("/admin/users")
 def admin_users(action: str = Form(...), name: str = Form(...), password: str = Form(""), role: str = Form("write"),
-                _: dict = Depends(require_admin)):
+                _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     check(re.compile(r"[A-Za-z0-9_.-]{1,64}"), name, "user name")
     if role not in ("read", "write", "admin", "replica"):
         raise HTTPException(422, "invalid role")
@@ -427,7 +435,7 @@ def admin_users(action: str = Form(...), name: str = Form(...), password: str = 
 
 
 @app.post("/admin/script")
-def admin_script(action: str = Form(...), _: dict = Depends(require_admin)):
+def admin_script(action: str = Form(...), _: SessionUser = Depends(require_admin)) -> RedirectResponse:
     if action == "load":
         load_script()
     elif action == "unload":
@@ -449,7 +457,7 @@ class ReplicationTest(BaseModel):
 
 
 @app.get("/admin/api/nodes")
-def api_nodes(_: dict = Depends(require_admin)) -> list[dict]:
+def api_nodes(_: SessionUser = Depends(require_admin)) -> list[dict[str, Any]]:
     nodes = []
     for name, db in admins.items():
         start = time.perf_counter()
@@ -467,7 +475,7 @@ def api_nodes(_: dict = Depends(require_admin)) -> list[dict]:
 
 
 @app.post("/admin/api/console")
-def api_console(body: ConsoleCommand, _: dict = Depends(require_admin)) -> dict:
+def api_console(body: ConsoleCommand, _: SessionUser = Depends(require_admin)) -> dict[str, Any]:
     if body.node not in admins:
         raise HTTPException(422, "unknown node")
     start = time.perf_counter()
@@ -477,7 +485,7 @@ def api_console(body: ConsoleCommand, _: dict = Depends(require_admin)) -> dict:
 
 
 @app.get("/admin/api/keys")
-def api_keys(node: str, prefix: str = "", _: dict = Depends(require_admin)) -> dict:
+def api_keys(node: str, prefix: str = "", _: SessionUser = Depends(require_admin)) -> dict[str, Any]:
     if node not in admins or not re.fullmatch(r"[A-Za-z0-9:_.-]{0,64}", prefix):
         raise HTTPException(422, "invalid node or prefix")
     db = admins[node]
@@ -492,9 +500,9 @@ def api_keys(node: str, prefix: str = "", _: dict = Depends(require_admin)) -> d
     return {"count": count, "keys": [{"key": k, "value": details[2 * i], "ttl": details[2 * i + 1]} for i, k in enumerate(keys)]}
 
 
-def wait_on_replicas(start: float, done) -> dict:
+def wait_on_replicas(start: float, done: Callable[[Node], bool]) -> dict[str, float | None]:
     """Polls every replica in parallel until done(replica) is true: the milliseconds since `start`, or None after 10 s."""
-    results = {}
+    results: dict[str, float | None] = {}
 
     def poll(name: str) -> None:
         while time.perf_counter() - start < 10:
@@ -515,7 +523,7 @@ def wait_on_replicas(start: float, done) -> dict:
 
 
 @app.post("/admin/api/replication-test")
-def api_replication_test(body: ReplicationTest, _: dict = Depends(require_admin)) -> dict:
+def api_replication_test(body: ReplicationTest, _: SessionUser = Depends(require_admin)) -> dict[str, Any]:
     """Writes on the primary, then measures when each replica holds the writes."""
     primary = admins["primary"]
     token = secrets.token_hex(8)
